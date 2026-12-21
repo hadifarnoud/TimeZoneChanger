@@ -90,9 +90,15 @@ need their own reload. Settings changed in Options also require page reloads.
 
 ## Technical Notes
 
-- Uses content-script + page-context injection model
-- Checks `location.hostname` before applying spoof logic
-- Supports all frames (`all_frames: true`)
+- The service worker injects `tzcInstallSpoof` (from `spoof.js`) into the page's
+  MAIN world with `chrome.scripting.executeScript` on `webNavigation.onCommitted`
+  (`injectImmediately`), for every frame whose URL is http(s).
+- Rules are resolved per tab and frame hostname by the service worker.
+- No content script, no `web_accessible_resources`, no DOM attribute and no
+  global marker on `window`; pages cannot probe for the extension that way.
+- Same-origin child realms (`about:blank`, `srcdoc`, same-origin frames) are
+  patched when the page obtains them through `contentWindow`/`contentDocument`
+  or `window.open`.
 - Maintains MV3 compatibility
 
 ## Development and verification
@@ -124,10 +130,12 @@ timezone aliases (for example `Asia/Kathmandu` to `Asia/Katmandu`).
 
 ### Known limitations
 
-- Configuration and page-context injection are asynchronous. Early page scripts
-  can see system timezone and retain original constructors before spoofing starts.
-- Workers, `about:blank` and `srcdoc` frames are not spoofed by the current
-  injection path. This is not a comprehensive fingerprinting/privacy boundary.
+- Injection happens at navigation commit. The race with early page scripts is
+  much smaller than before, but commit-time `executeScript` is not guaranteed to
+  run before inline page scripts.
+- Workers are still not spoofed. `about:blank` and same-origin iframes are
+  patched through accessor hooks (`window.frames[i]` / `window[i]` are not).
+  This is not a comprehensive fingerprinting/privacy boundary.
 - Changes to settings require reload; changing an already-confirmed auto lock
   requires a new tab.
 - Date/Intl patching cannot be indistinguishable from native APIs. Nonstandard
