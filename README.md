@@ -119,10 +119,10 @@ node tests/browser-smoke.cjs
 
 The optional integration probe uses installed Chrome and its DevTools protocol to
 load the unpacked extension in a **new temporary headless profile**, not your
-regular browser. On Windows it defaults to the standard Chrome installation;
-set `CHROME_PATH` for another installation. It needs a Chrome version supporting
+regular browser. It defaults to the standard Chrome installation on macOS and
+Windows; set `CHROME_PATH` for another installation. It needs a Chrome version supporting
 `Extensions.loadUnpacked` with `--enable-unsafe-extension-debugging`. Temporary
-profiles are retained under `%LOCALAPPDATA%\Temp\opencode\tzc-chrome-*` for diagnosis.
+profiles are retained under the OS temp directory (`tzc-chrome-*`) for diagnosis.
 
 The probe checks normal/strict-CSP pages, same/cross-origin frames, popup
 validation, site rules and tab disable/fixed/inherit. Chrome may canonicalize

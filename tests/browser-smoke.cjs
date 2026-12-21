@@ -46,8 +46,9 @@ async function until(check,description) {
 }
 
 async function main() {
-  const chromePath=process.env.CHROME_PATH || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
-  const tempRoot=process.platform==='win32'?path.join(process.env.LOCALAPPDATA,'Temp','opencode'):os.tmpdir();
+  const defaultChrome=process.platform==='darwin'?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':process.platform==='win32'?'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe':'google-chrome';
+  const chromePath=process.env.CHROME_PATH || defaultChrome;
+  const tempRoot=os.tmpdir();
   const profile=fs.mkdtempSync(path.join(tempRoot,'tzc-chrome-'));
   const server=http.createServer((req,res)=>{
     if(req.url==='/favicon.ico'){res.writeHead(204);res.end();return;}
@@ -86,11 +87,14 @@ async function main() {
     for(const route of ['/normal','/strict']) {
       const tab=await page(`http://127.0.0.1:${server.address().port}${route}`);
       if(route==='/normal') normal=tab;
-      // Config is asynchronous; wait until successful injection or an explicit CSP failure.
-      await until(async()=>await cdp.evaluate(tab.sessionId,'!!window.__TZ_SPOOFED__') || cdp.events.some(e=>e.sessionId===tab.sessionId && e.method==='Log.entryAdded' && /Content Security Policy/.test(e.params.entry.text)),'injection or CSP block');
-      const probe=await cdp.evaluate(tab.sessionId,`(async()=>({route:${JSON.stringify(route)},earlyTimezone,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone,savedFormatterTimezone:savedFormatter().resolvedOptions().timeZone,worker:await workerResult,offset:new Date('2026-01-15T12:00:00.123Z').getTimezoneOffset(),frames:['same','blank','srcdoc'].map(id=>({id,timezone:document.getElementById(id).contentWindow.Intl.DateTimeFormat().resolvedOptions().timeZone}))}))()`);
+      // Injection is done by scripting.executeScript (MAIN world), so page CSP does not block it.
+      await until(()=>cdp.evaluate(tab.sessionId,'Intl.DateTimeFormat().resolvedOptions().timeZone === "Asia/Tokyo"'),'injection');
+      const probe=await cdp.evaluate(tab.sessionId,`(async()=>({route:${JSON.stringify(route)},earlyTimezone,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone,savedFormatterTimezone:savedFormatter().resolvedOptions().timeZone,worker:await workerResult,offset:new Date('2026-01-15T12:00:00.123Z').getTimezoneOffset(),frames:['same','blank','srcdoc'].map(id=>({id,timezone:document.getElementById(id).contentWindow.Intl.DateTimeFormat().resolvedOptions().timeZone})),createdBlankTimezone:(()=>{const f=document.createElement('iframe');f.src='about:blank';document.body.appendChild(f);return f.contentWindow.Intl.DateTimeFormat().resolvedOptions().timeZone;})(),markers:{dataset:document.documentElement.dataset.tzChanger,spoofed:window.__TZ_SPOOFED__}}))()`);
       results.probes.push(probe);
       if(route==='/normal') { assert.equal(probe.timezone,'Asia/Tokyo');assert.equal(probe.offset,-540); }
+      assert.equal(probe.createdBlankTimezone,'Asia/Tokyo');
+      assert.equal(probe.markers.dataset,undefined);
+      assert.equal(probe.markers.spoofed,undefined);
       const {frameTree}=await cdp.send('Page.getFrameTree',{},tab.sessionId);
       results.probes.at(-1).frameUrls=frameTree.childFrames?.map(frame=>frame.frame.url);
       const cross=await until(async()=>{
@@ -98,7 +102,7 @@ async function main() {
         return targetInfos.filter(target=>target.type==='iframe'&&target.url.includes('localhost:')).at(-1);
       },'cross-origin frame target');
       const {sessionId}=await cdp.send('Target.attachToTarget',{targetId:cross.targetId,flatten:true});
-      await until(()=>cdp.evaluate(sessionId,'!!window.__TZ_SPOOFED__'),'cross-origin injection');
+      await until(()=>cdp.evaluate(sessionId,'Intl.DateTimeFormat().resolvedOptions().timeZone === "Asia/Tokyo"'),'cross-origin injection');
       const crossTimezone=await cdp.evaluate(sessionId,'Intl.DateTimeFormat().resolvedOptions().timeZone');
       assert.equal(crossTimezone,'Asia/Tokyo');
       results.probes.at(-1).crossTimezone=crossTimezone;
