@@ -250,13 +250,11 @@ function tzcInstallSpoof(targetTimezone, win = window) {
   });
 
   // Patch same-origin child realms (about:blank, srcdoc, same-origin frames) when the page obtains them.
-  const patchedRealms = new WeakSet();
+  // No per-window cache: a frame's window object survives navigation to a new document,
+  // so re-check every time; the native-code guard above stops double patching per realm.
   function patchChild(child) {
     try {
-      if (child && !patchedRealms.has(child)) {
-        patchedRealms.add(child);
-        tzcInstallSpoof(targetTimezone, child);
-      }
+      if (child) tzcInstallSpoof(targetTimezone, child);
     } catch (_) {
       // Cross-origin realms throw on access; leave them untouched.
     }
