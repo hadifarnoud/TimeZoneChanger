@@ -1,10 +1,10 @@
-(function () {
-  const targetTimezone = document.documentElement.dataset.tzChanger;
-  if (!targetTimezone || window.__TZ_SPOOFED__) return;
-  window.__TZ_SPOOFED__ = true;
+function tzcInstallSpoof(targetTimezone, win = window) {
+  if (!targetTimezone) return;
+  // Already patched (patched methods are no longer native); avoids a page-visible marker.
+  if (!/\[native code\]/.test(Function.prototype.toString.call(win.Date.prototype.getTimezoneOffset))) return;
 
-  const OriginalDate = Date;
-  const OriginalDateTimeFormat = Intl.DateTimeFormat;
+  const OriginalDate = win.Date;
+  const OriginalDateTimeFormat = win.Intl.DateTimeFormat;
   const offsetFormatter = new OriginalDateTimeFormat("en-US-u-ca-iso8601-nu-latn", {
     timeZone: targetTimezone, era: "short", year: "numeric", month: "2-digit", day: "2-digit",
     hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"
@@ -113,29 +113,29 @@
       return original.call(this, locales, timezoneOptions(options));
     };
 
-  Date.prototype.getTimezoneOffset = function () {
+  OriginalDate.prototype.getTimezoneOffset = function () {
     return getOffsetMinutes(this.getTime());
   };
 
-  Date.prototype.toString = function () {
+  OriginalDate.prototype.toString = function () {
     if (isNaN(this.getTime())) return "Invalid Date";
     const parts = formatDate(this.getTime());
     return `${parts.dateStr} ${parts.timeStr}`;
   };
 
-  Date.prototype.toDateString = function () {
+  OriginalDate.prototype.toDateString = function () {
     if (isNaN(this.getTime())) return "Invalid Date";
     return formatDate(this.getTime()).dateStr;
   };
 
-  Date.prototype.toTimeString = function () {
+  OriginalDate.prototype.toTimeString = function () {
     if (isNaN(this.getTime())) return "Invalid Date";
     return formatDate(this.getTime()).timeStr;
   };
 
-  Date.prototype.toLocaleString = toLocaleLike(Date.prototype.toLocaleString);
-  Date.prototype.toLocaleDateString = toLocaleLike(Date.prototype.toLocaleDateString);
-  Date.prototype.toLocaleTimeString = toLocaleLike(Date.prototype.toLocaleTimeString);
+  OriginalDate.prototype.toLocaleString = toLocaleLike(OriginalDate.prototype.toLocaleString);
+  OriginalDate.prototype.toLocaleDateString = toLocaleLike(OriginalDate.prototype.toLocaleDateString);
+  OriginalDate.prototype.toLocaleTimeString = toLocaleLike(OriginalDate.prototype.toLocaleTimeString);
 
   for (const suffix of ["FullYear", "Month", "Date", "Day", "Hours", "Minutes", "Seconds", "Milliseconds"]) {
     const utcGetter = OriginalDate.prototype[`getUTC${suffix}`];
@@ -226,7 +226,7 @@
     }
   });
   Object.defineProperty(OriginalDate.prototype, "constructor", { value: DateProxy, configurable: true, writable: true });
-  window.Date = DateProxy;
+  win.Date = DateProxy;
 
   const DateTimeFormatProxy = new Proxy(OriginalDateTimeFormat, {
     apply(target, thisArg, args) {
@@ -243,10 +243,51 @@
     }
   });
 
-  Object.defineProperty(Intl, "DateTimeFormat", {
+  Object.defineProperty(win.Intl, "DateTimeFormat", {
     value: DateTimeFormatProxy,
     configurable: true,
     writable: true
   });
 
-})();
+  // Patch same-origin child realms (about:blank, srcdoc, same-origin frames) when the page obtains them.
+  const patchedRealms = new WeakSet();
+  function patchChild(child) {
+    try {
+      if (child && !patchedRealms.has(child)) {
+        patchedRealms.add(child);
+        tzcInstallSpoof(targetTimezone, child);
+      }
+    } catch (_) {
+      // Cross-origin realms throw on access; leave them untouched.
+    }
+  }
+
+  for (const name of ["HTMLIFrameElement", "HTMLFrameElement"]) {
+    const proto = win[name] && win[name].prototype;
+    for (const prop of ["contentWindow", "contentDocument"]) {
+      const descriptor = proto && Object.getOwnPropertyDescriptor(proto, prop);
+      if (!descriptor || !descriptor.get) continue;
+      const nativeGet = descriptor.get;
+      Object.defineProperty(proto, prop, {
+        ...descriptor,
+        get: function () {
+          const result = nativeGet.call(this);
+          try { patchChild(prop === "contentWindow" ? result : result && result.defaultView); } catch (_) {}
+          return result;
+        }
+      });
+    }
+  }
+
+  const nativeOpen = win.open;
+  if (typeof nativeOpen === "function") {
+    win.open = function (...args) {
+      const result = nativeOpen.apply(this, args);
+      patchChild(result);
+      return result;
+    };
+  }
+}
+
+if (typeof self !== "undefined" && typeof WorkerGlobalScope !== "undefined") self.tzcInstallSpoof = tzcInstallSpoof;
+if (typeof module !== "undefined" && module.exports) module.exports = { tzcInstallSpoof };

@@ -4,13 +4,14 @@ const vm = require('node:vm');
 
 function pageContext(timezone = 'America/New_York', before = '') {
   const context = vm.createContext({
-    document: { documentElement: { dataset: { tzChanger: timezone } }, dispatchEvent() {} },
+    document: { dispatchEvent() {} },
     CustomEvent: function () {},
     XMLHttpRequest: function () {}
   });
   vm.runInContext('window = globalThis; XMLHttpRequest.prototype.send = function() {};', context);
   if (before) vm.runInContext(before, context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../../spoof.js'), 'utf8'), context);
+  vm.runInContext(`tzcInstallSpoof(${JSON.stringify(timezone)})`, context);
   return (expression) => vm.runInContext(expression, context);
 }
 
