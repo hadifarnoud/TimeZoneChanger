@@ -1,4 +1,4 @@
-importScripts("shared.js");
+importScripts("shared.js", "spoof.js");
 
 const APIS = [
   {
@@ -211,6 +211,19 @@ async function initialize() {
   await updateTimezone(true);
 }
 
+async function injectSpoof(details) {
+  const hostname = getHostname(details.url || "");
+  if (!hostname || !Number.isInteger(details.tabId) || details.tabId < 0) return;
+  const config = await getPageConfig(details.tabId, hostname);
+  if (!config.shouldSpoof || !config.timezone) return;
+  const target = details.documentId ? { tabId: details.tabId, documentIds: [details.documentId] } : { tabId: details.tabId, frameIds: [details.frameId] };
+  try {
+    await chrome.scripting.executeScript({ target, world: "MAIN", injectImmediately: true, func: tzcInstallSpoof, args: [config.timezone] });
+  } catch (_) {
+    // Frame gone, restricted page, or navigated away: nothing to spoof.
+  }
+}
+
 function reportFailure(error) {
   console.warn("[TZ] Operation failed:", error?.message || error);
 }
@@ -222,6 +235,9 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 chrome.webNavigation.onBeforeNavigate.addListener((details) => {
   if (details.frameId === 0) updateTimezone().catch(reportFailure);
+});
+chrome.webNavigation.onCommitted.addListener((details) => {
+  injectSpoof(details).catch(reportFailure);
 });
 chrome.tabs.onRemoved.addListener((tabId) => { clearTabState(tabId).catch(reportFailure); });
 
@@ -238,14 +254,6 @@ function mutateSettings(change) {
 
 async function handleMessage(msg, sender) {
   if (msg.action === "refresh") return { success: await updateTimezone(true) };
-  if (msg.action === "tzc:get-page-config") {
-    const tabId = sender?.tab?.id;
-    const hostname = String(msg.hostname || "").trim().toLowerCase();
-    if (!Number.isInteger(tabId) || tabId < 0 || !hostname) {
-      return { shouldSpoof: false, mode: "disable", timezone: SYSTEM_TIMEZONE, source: "invalid" };
-    }
-    return getPageConfig(tabId, hostname);
-  }
   if (msg.action === "tzc:get-settings") {
     const [settings, runtime] = await Promise.all([getSettings(), getRuntimeState()]);
     return { settings, runtime, systemTimezone: SYSTEM_TIMEZONE };
@@ -304,7 +312,7 @@ async function handleMessage(msg, sender) {
   }
 }
 
-const MESSAGE_ACTIONS = new Set(["refresh", "tzc:get-page-config", "tzc:get-settings", "tzc:update-settings", "tzc:add-excluded-site", "tzc:set-site-rule", "tzc:set-tab-rule", "tzc:get-tab-status"]);
+const MESSAGE_ACTIONS = new Set(["refresh", "tzc:get-settings", "tzc:update-settings", "tzc:add-excluded-site", "tzc:set-site-rule", "tzc:set-tab-rule", "tzc:get-tab-status"]);
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!MESSAGE_ACTIONS.has(msg?.action)) return false;
   handleMessage(msg, sender).then(sendResponse, (error) => {
