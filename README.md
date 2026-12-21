@@ -142,7 +142,6 @@ timezone aliases (for example `Asia/Kathmandu` to `Asia/Katmandu`).
   date-string parsing is engine-specific; standard ISO and common legacy forms,
   local setters and DST transitions have regression coverage, not a guarantee
   of compatibility with every exotic Date use.
-- `inject.js` is a legacy reference and has no runtime effect.
 
 ## License
 
