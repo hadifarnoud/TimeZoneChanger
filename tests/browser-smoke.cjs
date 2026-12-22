@@ -198,4 +198,5 @@ async function main() {
     // Keep only the isolated profile for diagnosis; never touch the user's profile.
   }
 }
-main().catch(error=>{console.error(error);process.exitCode=1;});
+module.exports={CDP,pause,until};
+if(require.main===module) main().catch(error=>{console.error(error);process.exitCode=1;});

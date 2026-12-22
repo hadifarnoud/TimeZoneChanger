@@ -1,0 +1,16 @@
+<!doctype html>
+<html><head><script>
+window.early = { timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, offset: new Date('2026-01-15T12:00:00Z').getTimezoneOffset() };
+const fromWorker = worker => new Promise((resolve, reject) => {
+  worker.onmessage = event => { resolve(event.data); worker.terminate(); };
+  worker.onerror = event => reject(String(event.message || 'worker error'));
+});
+window.blobWorker = fromWorker(new Worker(URL.createObjectURL(new Blob(['postMessage({timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, offset: new Date("2026-01-15T12:00:00Z").getTimezoneOffset()})'], { type: 'text/javascript' }))));
+window.fileWorker = fromWorker(new Worker('/worker.js'));
+</script>
+<meta charset="utf-8"><title>Debugger engine probe</title></head>
+<body>
+<iframe id="same" src="/frame.html"></iframe>
+<iframe id="blank" src="about:blank"></iframe>
+<iframe id="cross" src="http://c.test:PORT/frame.html"></iframe>
+</body></html>
