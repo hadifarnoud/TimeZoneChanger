@@ -318,18 +318,31 @@ async function reconcileDebuggerTab(tabId, url) {
 
 async function onDebuggerCommitted(details) {
   if (details.frameId !== 0) return;
-  const entry = debuggerTabs.get(details.tabId);
-  if (!entry) return;
-  if (entry.lateAttach) {
+  const { tabId, url } = details;
+  if (debuggerAttaching.has(tabId)) await debuggerAttaching.get(tabId);
+  let entry = debuggerTabs.get(tabId);
+  let reload = false;
+  if (!entry) {
+    // Not attached yet: a new tab left chrome://newtab (attach is refused
+    // while a chrome:// page is committed), or attach lost the race with the
+    // commit. Attach now and reload so the page starts under the override.
+    if (!getHostname(url) || !(await isDebuggerEngine())) return;
+    if (!(await mayAttachForNavigation(tabId, url))) return;
+    if (!(await attachDebuggerTab(tabId, { url }))) return;
+    entry = debuggerTabs.get(tabId);
+    reload = true;
+  } else if (entry.lateAttach) {
     entry.lateAttach = false;
-    // Attached after this navigation's request left the browser: the document
-    // was not intercepted, so its timezone may be wrong. Reload once.
-    if (!entry.interceptedMain && getHostname(details.url)) {
-      await chrome.tabs.reload(details.tabId);
-      return;
-    }
+    // Attached after this navigation's request left the browser.
+    reload = !entry.interceptedMain && !!getHostname(url);
   }
-  await reconcileDebuggerTab(details.tabId, details.url);
+  // Never reload a form submission: it could silently re-send a POST. Its
+  // override is applied late by the reconcile below.
+  if (reload && details.transitionType !== "form_submit") {
+    await chrome.tabs.reload(tabId);
+    return;
+  }
+  await reconcileDebuggerTab(tabId, url);
 }
 
 async function onDebuggerNavigationError(details) {
