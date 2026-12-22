@@ -244,6 +244,7 @@ chrome.webNavigation.onCommitted.addListener((details) => {
   injectSpoof(details).catch(reportFailure);
   onDebuggerCommitted(details).catch(reportFailure);
 });
+chrome.webRequest.onBeforeRequest.addListener(onDebuggerBeforeRequest, { urls: ["http://*/*", "https://*/*"], types: ["main_frame"] });
 chrome.webNavigation.onErrorOccurred.addListener((details) => {
   onDebuggerNavigationError(details).catch(reportFailure);
 });

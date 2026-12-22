@@ -31,12 +31,13 @@ function backgroundContext(options = {}) {
   storage.onChanged = event('storageChanged');
   const chrome = {
     storage,
+    webRequest:{onBeforeRequest:event('beforeRequest')},
     debugger:{
       onEvent:event('debuggerEvent'),onDetach:event('debuggerDetach'),
       async attach(){},async detach(){},async getTargets(){return [];},
       async sendCommand(_target,method){return method==='Target.getTargetInfo'?{targetInfo:{targetId:'T',type:'page'}}:{};}
     },
-    runtime:{onInstalled:event('installed'),onStartup:event('startup'),onMessage:event('message')},
+    runtime:{getURL:p=>'chrome-extension://test/'+p,onInstalled:event('installed'),onStartup:event('startup'),onMessage:event('message')},
     alarms:{onAlarm:event('alarm'),create(){}},
     webNavigation:{onBeforeNavigate:event('navigate'),onCommitted:event('committed'),onErrorOccurred:event('navigationError')},
     scripting:{async executeScript(injection){(options.injections||[]).push(injection);}},

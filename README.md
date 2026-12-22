@@ -29,7 +29,7 @@ Choose the engine in Options > Engine. Both engines use the same rules
 | | Patch (default) | Debugger |
 |---|---|---|
 | How | Injects `tzcInstallSpoof` into each frame at navigation commit and rewrites `Date`/`Intl` | `chrome.debugger` + CDP `Emulation.setTimezoneOverride`; Chrome's own timezone emulation |
-| Page scripts | Patch can run after early inline scripts | Applied before the first page script (verified) |
+| Page scripts | Patch can run after early inline scripts | Applied before the first page script for browser-initiated and same-origin navigations (verified); late for navigations started by another site |
 | Workers | Not spoofed | Dedicated workers spoofed (verified) |
 | Iframes | Same-origin and `about:blank` through accessor hooks; cross-origin frames injected separately | All frames; out-of-process frames get their own site's rule |
 | Detectable patching | `Date`/`Intl` functions are replaced | Nothing patched; functions stay `[native code]` |
@@ -51,8 +51,22 @@ Choose the engine in Options > Engine. Both engines use the same rules
   with the same referrer). Chrome queues renderer commands during a navigation,
   so an override sent while the request is paused arrives after the first
   scripts. The restart happens only when the next document needs a different
-  timezone than the tab's current one. POST navigations are not restarted;
-  their override can arrive late.
+  timezone than the tab's current one.
+- **The early-script guarantee covers browser-initiated and same-origin
+  navigations only**: address bar, bookmarks, back/forward button, reloads of
+  such pages, new tabs, and links or scripts on a page of the same origin. A
+  restart turns the navigation into a browser-initiated one (no
+  `Sec-Fetch-Site: cross-site`, `SameSite=Strict` cookies sent), which would
+  let another site bypass a CSRF defence. So a navigation started by another
+  site (cross-site link, form, redirect, `window.open`) is never restarted: its
+  override is sent at once and can arrive after the first scripts. The
+  initiator comes from `webRequest.onBeforeRequest` (hence the `webRequest`
+  permission); when it is unknown, the navigation is not restarted. POST
+  navigations are never restarted.
+- After every top-level commit and failed navigation (download, 204, Stop,
+  cancelled `beforeunload`, back/forward cache, prerender activation) the
+  extension sets the override again for the current document, so a late or
+  stale override is corrected after the first scripts.
 - Switching to Patch detaches all tabs.
 
 ## Default Protected Domains
@@ -209,8 +223,13 @@ timezone aliases (for example `Asia/Kathmandu` to `Asia/Katmandu`).
   service worker restart), that first document can load with the real
   timezone. The extension reloads the tab once if it did not intercept the
   top-level request.
-- POST navigations and navigations inside out-of-process iframes are not
-  restarted; their new override can arrive after the first scripts.
+- Navigations started by another site, POST navigations and navigations
+  inside out-of-process iframes are not restarted; their new override can
+  arrive after the first scripts (verified: a link from a.test to b.test ran
+  its first script with a.test's timezone, then b.test's after commit).
+- A page restored from the back/forward cache keeps the timezone it had until
+  the commit handler sets it again (verified: a.test → excluded host → Back
+  ends on a.test's timezone).
 - Shared and service workers, the infobar Cancel flow and service worker
   restarts were not verified end to end.
 

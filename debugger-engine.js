@@ -17,6 +17,13 @@ const debuggerChildren = new Map();
 const debuggerFrameUrls = new Map();
 // tabId -> Promise of an attach in progress
 const debuggerAttaching = new Map();
+// `${tabId} ${url}` -> { initiator, at } from webRequest.onBeforeRequest
+// (main_frame). initiator is undefined for browser-initiated navigations.
+const debuggerNavInitiators = new Map();
+// `${tabId} ${url}` -> { type, at } from Page.frameStartedNavigating.
+const debuggerNavTypes = new Map();
+const NAV_SIGNAL_WAIT_MS = 500;
+const NAV_SIGNAL_TTL_MS = 30000;
 // tabId -> counter bumped on every detach, so an attach or rebuild that
 // started before the detach cannot leave an orphan entry.
 const debuggerGenerations = new Map();
@@ -95,6 +102,8 @@ async function mayAttachForNavigation(tabId, url) {
 }
 
 async function setupDebuggerSession(target) {
+  // Page events give the navigation type (reload, history) of the top frame.
+  if (!target.sessionId) await debuggerSend(target, "Page.enable");
   await debuggerSend(target, "Fetch.enable", { patterns: DOCUMENT_PATTERNS });
   await debuggerSend(target, "Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
 }
@@ -266,7 +275,14 @@ async function onDebuggerRequestPaused(source, params) {
       await debuggerSend(target, "Fetch.continueRequest", { requestId: params.requestId }).catch(reportFailure);
     }
   }
-  if (bounce) await renavigate(target, bounce);
+  if (!bounce) return;
+  try {
+    await renavigate(target, bounce);
+  } catch (error) {
+    // Never lose the user's navigation.
+    reportFailure(error);
+    await chrome.tabs.update(tabId, { url: bounce.url }).catch(reportFailure);
+  }
 }
 
 // Returns a bounce plan when the paused top-level request must be restarted
@@ -279,6 +295,9 @@ async function planRequest(tabId, sessionId, params) {
     debuggerFrameUrls.set(`${tabId}:${params.frameId}`, url);
     return null;
   }
+  // Signals recorded for this navigation (or older ones) must not be reused
+  // for a later navigation to the same URL.
+  const signals = sessionId ? null : takeNavSignals(tabId, url);
   const timezone = await timezoneForUrl(tabId, url);
   const entry = sessionId ? debuggerChildren.get(`${tabId}:${sessionId}`) : debuggerTabs.get(tabId);
   if (!sessionId && entry) entry.interceptedMain = true;
@@ -287,10 +306,13 @@ async function planRequest(tabId, sessionId, params) {
     return null;
   }
   if (!sessionId && entry && params.request?.method === "GET" && entry.bounced !== url) {
-    // One restart per navigation; the restarted request clears the guard.
-    entry.bounced = url;
-    entry.expectAbort = url;
-    return { entry, timezone, url, referrer: params.request.headers?.Referer || params.request.headers?.referer || "" };
+    const navigation = await restartableNavigation(tabId, url, signals);
+    if (navigation) {
+      // One restart per navigation; the restarted request clears the guard.
+      entry.bounced = url;
+      entry.expectAbort = url;
+      return { entry, timezone, url, navigationType: navigation.type, referrer: params.request.headers?.Referer || params.request.headers?.referer || "" };
+    }
   }
   // POST, child frame or repeated bounce: best effort, may apply late.
   if (entry) entry.bounced = "";
@@ -298,8 +320,81 @@ async function planRequest(tabId, sessionId, params) {
   return null;
 }
 
-async function renavigate(target, { entry, timezone, url, referrer }) {
+function navSignalKey(tabId, url) {
+  return `${tabId} ${url}`;
+}
+
+function pruneNavSignals() {
+  const now = Date.now();
+  for (const map of [debuggerNavInitiators, debuggerNavTypes]) {
+    for (const [key, value] of map) if (now - value.at > NAV_SIGNAL_TTL_MS) map.delete(key);
+  }
+}
+
+function onDebuggerBeforeRequest(details) {
+  if (details.frameId !== 0 || details.tabId < 0) return;
+  pruneNavSignals();
+  debuggerNavInitiators.set(navSignalKey(details.tabId, details.url), { initiator: details.initiator, at: Date.now() });
+}
+
+function onDebuggerNavigationStarted(source, params) {
+  if (source.sessionId || params.frameId !== debuggerTabs.get(source.tabId)?.targetId) return;
+  if (params.navigationType === "sameDocument" || params.navigationType === "historySameDocument") return;
+  debuggerNavTypes.set(navSignalKey(source.tabId, params.url), { type: params.navigationType, at: Date.now() });
+}
+
+// A restart replaces the navigation with a browser-initiated one. For a
+// navigation started by another site that would change its request: no
+// Sec-Fetch-Site cross-site and SameSite=Strict cookies sent, a CSRF bypass.
+// So restart only navigations that are already browser-initiated (address
+// bar, bookmark, back/forward button: webRequest reports no initiator; a
+// reload keeps the initiator of the entry it reloads) or started by a page of
+// the same origin. Unknown = no restart.
+function takeNavSignals(tabId, url) {
+  const key = navSignalKey(tabId, url);
+  const signals = { initiator: debuggerNavInitiators.get(key), type: debuggerNavTypes.get(key)?.type || "" };
+  debuggerNavInitiators.delete(key);
+  debuggerNavTypes.delete(key);
+  return signals;
+}
+
+async function restartableNavigation(tabId, url, signals) {
+  let signal = signals.initiator;
+  if (!signal) {
+    // The webRequest event normally arrives before the pause; wait briefly.
+    const key = navSignalKey(tabId, url);
+    const deadline = Date.now() + NAV_SIGNAL_WAIT_MS;
+    while (!debuggerNavInitiators.has(key) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+    signal = debuggerNavInitiators.get(key);
+    debuggerNavInitiators.delete(key);
+  }
+  let sameOrigin = false;
+  try { sameOrigin = !!signal && signal.initiator === new URL(url).origin; } catch (_) { /* invalid URL */ }
+  // Our own restarts (Page.navigate from this extension) carry the extension
+  // origin; Chrome keeps that initiator for later reloads of the entry.
+  const ownOrigin = !!signal && signal.initiator === new URL(chrome.runtime.getURL("")).origin;
+  const restart = !!signal && (signal.initiator === undefined || ownOrigin || sameOrigin);
+  console.debug("[TZ] debugger navigation", JSON.stringify({ tabId, url, initiator: signal ? signal.initiator ?? "browser" : "unknown", type: signals.type, restart }));
+  return restart ? { type: signals.type } : null;
+}
+
+async function renavigate(target, { entry, timezone, url, navigationType, referrer }) {
   await sendTimezone(target.tabId, "", entry, timezone);
+  if (navigationType === "reload" || navigationType === "reloadBypassingCache") {
+    await debuggerSend(target, "Page.reload", { ignoreCache: navigationType === "reloadBypassingCache" });
+    return;
+  }
+  if (navigationType === "historyDifferentDocument" || navigationType === "restore") {
+    const { currentIndex, entries } = await debuggerSend(target, "Page.getNavigationHistory");
+    const match = entries
+      .map((item, index) => ({ item, distance: Math.abs(index - currentIndex) }))
+      .filter(({ item, distance }) => distance > 0 && item.url === url)
+      .sort((a, b) => a.distance - b.distance)[0];
+    if (match) {
+      await debuggerSend(target, "Page.navigateToHistoryEntry", { entryId: match.item.id });
+      return;
+    }
+  }
   await debuggerSend(target, "Page.navigate", referrer ? { url, referrer } : { url });
 }
 
@@ -464,6 +559,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (method === "Fetch.requestPaused") onDebuggerRequestPaused(source, params).catch(reportFailure);
   else if (method === "Target.attachedToTarget") onDebuggerAttached(source, params).catch(reportFailure);
   else if (method === "Target.detachedFromTarget") onDebuggerDetachedFromTarget(source, params);
+  else if (method === "Page.frameStartedNavigating") onDebuggerNavigationStarted(source, params);
 });
 chrome.debugger.onDetach.addListener((source, reason) => { onDebuggerDetach(source, reason).catch(reportFailure); });
 chrome.tabs.onCreated.addListener((tab) => { onDebuggerTabCreated(tab).catch(reportFailure); });
