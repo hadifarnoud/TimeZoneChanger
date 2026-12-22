@@ -7,10 +7,14 @@ const DEBUGGER_PROTOCOL = "1.3";
 const DEBUGGER_DETACHED_KEY = "debuggerDetachedV1";
 const DOCUMENT_PATTERNS = [{ resourceType: "Document", requestStage: "Request" }];
 
-// tabId -> { targetId, lateAttach, interceptedMain, timezone }
+// tabId -> { targetId, lateAttach, interceptedMain, timezone, bounced }
+// `timezone` is the override last sent on that session (null = unknown).
 const debuggerTabs = new Map();
 // `${tabId}:${sessionId}` -> { targetId, type, timezone }
 const debuggerChildren = new Map();
+// `${tabId}:${frameId}` -> URL of a subframe document request seen by a
+// parent session; out-of-process iframe targets attach with an empty URL.
+const debuggerFrameUrls = new Map();
 // tabId -> Promise of an attach in progress
 const debuggerAttaching = new Map();
 
@@ -48,7 +52,7 @@ async function setupDebuggerSession(target) {
 }
 
 // Attach to one tab. Returns true when this extension owns a working session.
-async function attachDebuggerTab(tabId, { lateAttach = false } = {}) {
+async function attachDebuggerTab(tabId, { lateAttach = false, url = "" } = {}) {
   if (debuggerTabs.has(tabId)) return true;
   if (debuggerAttaching.has(tabId)) return debuggerAttaching.get(tabId);
   const attempt = (async () => {
@@ -63,8 +67,16 @@ async function attachDebuggerTab(tabId, { lateAttach = false } = {}) {
     }
     try {
       const { targetInfo } = await debuggerSend(target, "Target.getTargetInfo");
-      debuggerTabs.set(tabId, { targetId: targetInfo.targetId, lateAttach, interceptedMain: false, timezone: "" });
+      const entry = { targetId: targetInfo.targetId, lateAttach, interceptedMain: false, timezone: null, bounced: "" };
+      debuggerTabs.set(tabId, entry);
       await setupDebuggerSession(target);
+      // Prime the override while no navigation is in flight: Chrome keeps it
+      // in the session state and restores it into every new document of the
+      // tab before any script runs. Not awaited, because during a navigation
+      // Chrome holds renderer commands until commit.
+      const timezone = await timezoneForUrl(tabId, url || targetInfo.url);
+      entry.timezone = timezone;
+      setSessionTimezone(target, timezone).catch(reportFailure);
       return true;
     } catch (error) {
       debuggerTabs.delete(tabId);
@@ -79,9 +91,15 @@ async function attachDebuggerTab(tabId, { lateAttach = false } = {}) {
   }
 }
 
+function forgetDebuggerChildren(tabId) {
+  for (const map of [debuggerChildren, debuggerFrameUrls]) {
+    for (const key of map.keys()) if (key.startsWith(`${tabId}:`)) map.delete(key);
+  }
+}
+
 async function detachDebuggerTab(tabId) {
   debuggerTabs.delete(tabId);
-  for (const key of debuggerChildren.keys()) if (key.startsWith(`${tabId}:`)) debuggerChildren.delete(key);
+  forgetDebuggerChildren(tabId);
   try { await chrome.debugger.detach({ tabId }); } catch (_) { /* not attached */ }
 }
 
@@ -90,7 +108,7 @@ async function attachAllDebuggerTabs() {
   const tabs = await chrome.tabs.query({});
   await Promise.all(tabs.map((tab) => {
     if (!getHostname(tab.url || "") || tab.id in detached) return null;
-    return attachDebuggerTab(tab.id).catch(reportFailure);
+    return attachDebuggerTab(tab.id, { url: tab.url }).catch(reportFailure);
   }));
 }
 
@@ -129,28 +147,75 @@ async function sessionTargetId(tabId, sessionId) {
   // Rebuild after a service worker restart.
   const { targetInfo } = await debuggerSend(debuggerTarget(tabId, sessionId), "Target.getTargetInfo");
   if (sessionId) debuggerChildren.set(`${tabId}:${sessionId}`, { targetId: targetInfo.targetId, type: targetInfo.type, timezone: "" });
-  else debuggerTabs.set(tabId, { targetId: targetInfo.targetId, lateAttach: false, interceptedMain: false, timezone: "" });
+  else debuggerTabs.set(tabId, { targetId: targetInfo.targetId, lateAttach: false, interceptedMain: false, timezone: null, bounced: "" });
   return targetInfo.targetId;
 }
 
+// Why not just set the override and continue: while a frame navigates, Chrome
+// holds commands for its renderer until the navigation commits (awaiting the
+// command here deadlocks), and the held command then races the new document's
+// first scripts and loses. Only the override already in the session state
+// when a navigation starts is applied before page scripts. So when the next
+// top-level document needs a different timezone, abort this navigation, set
+// the override while the tab is idle, and start the same navigation again.
 async function onDebuggerRequestPaused(source, params) {
   const { tabId, sessionId } = source;
   const target = debuggerTarget(tabId, sessionId);
+  let bounce = null;
   try {
-    // Only a target's own top document selects its timezone. In-process
-    // subframes share the renderer (and its timezone) with their parent;
-    // out-of-process frames get their own session in onDebuggerAttached.
-    if (params.frameId !== await sessionTargetId(tabId, sessionId)) return;
-    const timezone = await timezoneForUrl(tabId, params.request?.url);
-    const entry = sessionId ? debuggerChildren.get(`${tabId}:${sessionId}`) : debuggerTabs.get(tabId);
-    if (!sessionId && entry) entry.interceptedMain = true;
-    if (await setSessionTimezone(target, timezone) && entry) entry.timezone = timezone;
+    bounce = await planRequest(tabId, sessionId, params);
   } catch (error) {
     reportFailure(error);
   } finally {
-    // A paused request that is never continued hangs the page.
-    await debuggerSend(target, "Fetch.continueRequest", { requestId: params.requestId }).catch(reportFailure);
+    // A paused request must always be resumed (continued or aborted), or the
+    // page hangs.
+    const aborted = !!bounce && await debuggerSend(target, "Fetch.failRequest", { requestId: params.requestId, errorReason: "Aborted" }).then(() => true, () => false);
+    if (!aborted) {
+      bounce = null;
+      await debuggerSend(target, "Fetch.continueRequest", { requestId: params.requestId }).catch(reportFailure);
+    }
   }
+  if (bounce) await renavigate(target, bounce);
+}
+
+// Returns a bounce plan when the paused top-level request must be restarted
+// under a new override, or null to continue it.
+async function planRequest(tabId, sessionId, params) {
+  const url = params.request?.url || "";
+  if (params.frameId !== await sessionTargetId(tabId, sessionId)) {
+    // In-process subframes share their parent's renderer and timezone.
+    // Remember the URL in case this frame becomes an out-of-process target.
+    debuggerFrameUrls.set(`${tabId}:${params.frameId}`, url);
+    return null;
+  }
+  const timezone = await timezoneForUrl(tabId, url);
+  const entry = sessionId ? debuggerChildren.get(`${tabId}:${sessionId}`) : debuggerTabs.get(tabId);
+  if (!sessionId && entry) entry.interceptedMain = true;
+  if (entry?.timezone === timezone) {
+    if (entry) entry.bounced = "";
+    return null;
+  }
+  if (!sessionId && entry && params.request?.method === "GET" && entry.bounced !== url) {
+    // One restart per navigation; the restarted request clears the guard.
+    entry.bounced = url;
+    return { entry, timezone, url, referrer: params.request.headers?.Referer || params.request.headers?.referer || "" };
+  }
+  // POST, child frame or repeated bounce: best effort, may apply late.
+  if (entry) {
+    entry.timezone = timezone;
+    entry.bounced = "";
+  }
+  setSessionTimezone(debuggerTarget(tabId, sessionId), timezone).catch(reportFailure);
+  return null;
+}
+
+async function renavigate(target, { entry, timezone, url, referrer }) {
+  if (await setSessionTimezone(target, timezone)) entry.timezone = timezone;
+  const { currentIndex, entries } = await debuggerSend(target, "Page.getNavigationHistory");
+  const near = [currentIndex - 1, currentIndex + 1].map((index) => entries[index]).find((item) => item?.url === url);
+  if (entries[currentIndex]?.url === url) await debuggerSend(target, "Page.reload");
+  else if (near) await debuggerSend(target, "Page.navigateToHistoryEntry", { entryId: near.id });
+  else await debuggerSend(target, "Page.navigate", referrer ? { url, referrer } : { url });
 }
 
 async function onDebuggerAttached(source, params) {
@@ -160,7 +225,8 @@ async function onDebuggerAttached(source, params) {
   try {
     if (info.type === "iframe") {
       debuggerChildren.set(`${tabId}:${params.sessionId}`, { targetId: info.targetId, type: info.type, timezone: "" });
-      const timezone = await timezoneForUrl(tabId, info.url);
+      const timezone = await timezoneForUrl(tabId, info.url || debuggerFrameUrls.get(`${tabId}:${info.targetId}`));
+      debuggerFrameUrls.delete(`${tabId}:${info.targetId}`);
       if (await setSessionTimezone(child, timezone)) debuggerChildren.get(`${tabId}:${params.sessionId}`).timezone = timezone;
       await setupDebuggerSession(child);
     } else if (info.type === "worker" || info.type === "shared_worker") {
@@ -185,7 +251,7 @@ async function onDebuggerDetach(source, reason) {
   const { tabId } = source;
   if (!Number.isInteger(tabId)) return;
   debuggerTabs.delete(tabId);
-  for (const key of debuggerChildren.keys()) if (key.startsWith(`${tabId}:`)) debuggerChildren.delete(key);
+  forgetDebuggerChildren(tabId);
   if (reason === "target_closed") return;
   // Cancel on the infobar or another client took over: respect it until the
   // tab goes to a different top-level URL or the engine is toggled.
@@ -202,7 +268,7 @@ async function onDebuggerBeforeNavigate(details) {
     if (detached[details.tabId] === details.url) return;
     await setDetachedTab(details.tabId, null);
   }
-  await attachDebuggerTab(details.tabId, { lateAttach: true });
+  await attachDebuggerTab(details.tabId, { lateAttach: true, url: details.url });
 }
 
 async function onDebuggerCommitted(details) {
@@ -219,12 +285,12 @@ async function onDebuggerTabCreated(tab) {
   if (!(await isDebuggerEngine())) return;
   const url = tab.pendingUrl || tab.url || "";
   if (url && url !== "about:blank" && !getHostname(url)) return;
-  await attachDebuggerTab(tab.id, { lateAttach: true });
+  await attachDebuggerTab(tab.id, { lateAttach: true, url });
 }
 
 async function onDebuggerTabRemoved(tabId) {
   debuggerTabs.delete(tabId);
-  for (const key of debuggerChildren.keys()) if (key.startsWith(`${tabId}:`)) debuggerChildren.delete(key);
+  forgetDebuggerChildren(tabId);
   await setDetachedTab(tabId, null);
 }
 
