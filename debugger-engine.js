@@ -4,7 +4,7 @@
 // rebuilt after the service worker restarts.
 
 const DEBUGGER_PROTOCOL = "1.3";
-const DEBUGGER_DETACHED_KEY = "debuggerDetachedV1";
+const DEBUGGER_STATE_KEY = "debuggerStateV1";
 const DOCUMENT_PATTERNS = [{ resourceType: "Document", requestStage: "Request" }];
 
 // tabId -> { targetId, lateAttach, interceptedMain, timezone, bounced }
@@ -30,20 +30,50 @@ function debuggerTarget(tabId, sessionId) {
   return sessionId ? { tabId, sessionId } : { tabId };
 }
 
-async function getDetachedTabs() {
-  const stored = (await chrome.storage.session.get(DEBUGGER_DETACHED_KEY))[DEBUGGER_DETACHED_KEY];
-  return stored && typeof stored === "object" ? stored : {};
+// Persistent (storage.session) engine state, written through one queue like
+// mutateTabState so concurrent onDetach events cannot overwrite each other.
+//   detached: tabId -> top-level URL when the debugger was detached
+//   canceled: the user clicked Cancel on the infobar; no automatic re-attach
+//             (start-up, new tabs) until the engine is toggled
+let debuggerStateCache = null;
+let debuggerStateWrites = Promise.resolve();
+
+function normalizeDebuggerState(raw) {
+  return {
+    detached: raw?.detached && typeof raw.detached === "object" ? raw.detached : {},
+    canceled: raw?.canceled === true
+  };
 }
 
-async function setDetachedTab(tabId, url) {
-  const detached = await getDetachedTabs();
-  if (url === null) {
-    if (!(tabId in detached)) return;
-    delete detached[tabId];
-  } else {
-    detached[tabId] = url;
-  }
-  await chrome.storage.session.set({ [DEBUGGER_DETACHED_KEY]: detached });
+async function getDebuggerState() {
+  if (debuggerStateCache) return debuggerStateCache;
+  const loaded = normalizeDebuggerState((await chrome.storage.session.get(DEBUGGER_STATE_KEY))[DEBUGGER_STATE_KEY]);
+  debuggerStateCache ??= loaded;
+  return debuggerStateCache;
+}
+
+function mutateDebuggerState(change) {
+  const write = debuggerStateWrites.catch(() => {}).then(async () => {
+    const next = structuredClone(await getDebuggerState());
+    if (change(next) === false) return;
+    await chrome.storage.session.set({ [DEBUGGER_STATE_KEY]: next });
+    debuggerStateCache = next;
+  });
+  debuggerStateWrites = write;
+  return write;
+}
+
+// May this tab be attached for a top-level navigation to `url`? A detached
+// tab stays detached until it navigates to a different URL.
+async function mayAttachForNavigation(tabId, url) {
+  const { detached } = await getDebuggerState();
+  if (!(tabId in detached)) return true;
+  if (detached[tabId] === url) return false;
+  await mutateDebuggerState((state) => {
+    if (state.detached[tabId] === url) return false;
+    delete state.detached[tabId];
+  });
+  return true;
 }
 
 async function setupDebuggerSession(target) {
@@ -104,7 +134,8 @@ async function detachDebuggerTab(tabId) {
 }
 
 async function attachAllDebuggerTabs() {
-  const detached = await getDetachedTabs();
+  const { detached, canceled } = await getDebuggerState();
+  if (canceled) return;
   const tabs = await chrome.tabs.query({});
   await Promise.all(tabs.map((tab) => {
     if (!getHostname(tab.url || "") || tab.id in detached) return null;
@@ -253,21 +284,21 @@ async function onDebuggerDetach(source, reason) {
   debuggerTabs.delete(tabId);
   forgetDebuggerChildren(tabId);
   if (reason === "target_closed") return;
-  // Cancel on the infobar or another client took over: respect it until the
-  // tab goes to a different top-level URL or the engine is toggled.
+  // Cancel on the infobar (Chrome detaches every tab at once) or another
+  // client took over: respect it until the tab goes to a different top-level
+  // URL or the engine is toggled.
   let url = "";
   try { url = (await chrome.tabs.get(tabId)).url || ""; } catch (_) { return; }
-  await setDetachedTab(tabId, url);
+  await mutateDebuggerState((state) => {
+    state.detached[tabId] = url;
+    if (reason === "canceled_by_user") state.canceled = true;
+  });
 }
 
 async function onDebuggerBeforeNavigate(details) {
   if (details.frameId !== 0 || !getHostname(details.url) || debuggerTabs.has(details.tabId)) return;
   if (!(await isDebuggerEngine())) return;
-  const detached = await getDetachedTabs();
-  if (details.tabId in detached) {
-    if (detached[details.tabId] === details.url) return;
-    await setDetachedTab(details.tabId, null);
-  }
+  if (!(await mayAttachForNavigation(details.tabId, details.url))) return;
   await attachDebuggerTab(details.tabId, { lateAttach: true, url: details.url });
 }
 
@@ -282,7 +313,7 @@ async function onDebuggerCommitted(details) {
 }
 
 async function onDebuggerTabCreated(tab) {
-  if (!(await isDebuggerEngine())) return;
+  if (!(await isDebuggerEngine()) || (await getDebuggerState()).canceled) return;
   const url = tab.pendingUrl || tab.url || "";
   if (url && url !== "about:blank" && !getHostname(url)) return;
   await attachDebuggerTab(tab.id, { lateAttach: true, url });
@@ -291,12 +322,18 @@ async function onDebuggerTabCreated(tab) {
 async function onDebuggerTabRemoved(tabId) {
   debuggerTabs.delete(tabId);
   forgetDebuggerChildren(tabId);
-  await setDetachedTab(tabId, null);
+  await mutateDebuggerState((state) => {
+    if (!(tabId in state.detached)) return false;
+    delete state.detached[tabId];
+  });
 }
 
 async function applyEngine(engine) {
   if (engine === "debugger") {
-    await chrome.storage.session.set({ [DEBUGGER_DETACHED_KEY]: {} });
+    await mutateDebuggerState((state) => {
+      state.detached = {};
+      state.canceled = false;
+    });
     await attachAllDebuggerTabs();
   } else {
     await detachAllDebuggerTabs();
@@ -305,7 +342,7 @@ async function applyEngine(engine) {
 
 async function getDebuggerTabStatus(tabId) {
   if (debuggerTabs.has(tabId)) return "attached";
-  if (tabId in (await getDetachedTabs())) return "detached";
+  if (tabId in (await getDebuggerState()).detached) return "detached";
   return "not-attached";
 }
 
