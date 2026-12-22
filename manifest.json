@@ -1,14 +1,15 @@
 {
   "manifest_version": 3,
   "name": "TimeZone Changer",
-  "version": "2.3",
+  "version": "3.0",
   "description": "Automatically changes browser timezone to match your IP's location.",
   "permissions": [
     "storage",
     "alarms",
     "webNavigation",
     "tabs",
-    "scripting"
+    "scripting",
+    "debugger"
   ],
   "host_permissions": [
     "https://freeipapi.com/*",

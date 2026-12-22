@@ -10,6 +10,7 @@
 
   const DEFAULT_SETTINGS = {
     defaultMode: "auto",
+    engine: "patch",
     excludedDomains: DEFAULT_EXCLUDED_DOMAINS,
     whitelistDomains: [],
     siteRules: {}
@@ -90,6 +91,7 @@
       siteRules: {}
     };
     safe.defaultMode = raw?.defaultMode === "disable" ? "disable" : "auto";
+    safe.engine = raw?.engine === "debugger" ? "debugger" : "patch";
 
     if (raw?.siteRules && typeof raw.siteRules === "object") {
       for (const [pattern, rule] of Object.entries(raw.siteRules)) {
