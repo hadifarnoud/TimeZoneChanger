@@ -105,7 +105,7 @@ function pickModeTimezone(tabStateEntry, behavior, runtimeTimezone) {
   return { mode: "auto", timezone: lockedTimezone };
 }
 
-async function getPageConfig(tabId, hostname) {
+async function getPageConfig(tabId, hostname, { waitForIp = true } = {}) {
   const [settings, initialRuntime, state] = await Promise.all([getSettings(), getRuntimeState(), getTabState()]);
   let runtime = initialRuntime;
   const behavior = TZC_SHARED.resolveHostnameBehavior(hostname, settings);
@@ -121,7 +121,7 @@ async function getPageConfig(tabId, hostname) {
   }
 
   const mode = tabEntry.tabOverride?.mode || behavior.mode;
-  if (mode === "auto" && !TZC_SHARED.isValidTimezone(tabEntry.lockedTimezone) && !TZC_SHARED.isValidTimezone(runtime.timezone)) {
+  if (waitForIp && mode === "auto" && !TZC_SHARED.isValidTimezone(tabEntry.lockedTimezone) && !TZC_SHARED.isValidTimezone(runtime.timezone)) {
     await updateTimezone();
     runtime = await getRuntimeState();
     tabEntry = (await getTabState())[tabId] || {};

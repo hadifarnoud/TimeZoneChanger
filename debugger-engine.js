@@ -231,7 +231,10 @@ async function sendTimezone(tabId, sessionId, entry, timezone) {
 async function timezoneForUrl(tabId, url) {
   const hostname = getHostname(url || "");
   if (!hostname) return "";
-  const config = await getPageConfig(tabId, hostname);
+  // Never hold a paused request for an IP lookup: without a known IP
+  // timezone, auto mode uses the system timezone (not locked) while the
+  // lookup started by onBeforeNavigate continues.
+  const config = await getPageConfig(tabId, hostname, { waitForIp: false });
   return config.shouldSpoof && config.timezone ? config.timezone : "";
 }
 
