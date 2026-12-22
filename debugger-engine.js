@@ -114,7 +114,7 @@ async function adoptDebuggerTab(tabId, targetInfo, generation, lateAttach) {
   const sent = (await getDebuggerState()).sent[sentKey(tabId)];
   if (debuggerTabs.has(tabId)) return debuggerTabs.get(tabId);
   if (debuggerGeneration(tabId) !== generation) return null;
-  const entry = { targetId: targetInfo.targetId, lateAttach, interceptedMain: false, timezone: typeof sent === "string" ? sent : null, bounced: "", expectAbort: "" };
+  const entry = { targetId: targetInfo.targetId, lateAttach, interceptedMain: false, timezone: typeof sent === "string" ? sent : null, bounced: "", expectAbort: "", restartedUrls: new Set() };
   debuggerTabs.set(tabId, entry);
   return entry;
 }
@@ -309,10 +309,11 @@ async function planRequest(tabId, sessionId, params) {
     return null;
   }
   if (!sessionId && entry && params.request?.method === "GET" && entry.bounced !== url) {
-    const navigation = await restartableNavigation(tabId, url, signals);
+    const navigation = await restartableNavigation(tabId, url, signals, entry, !!params.redirectedRequestId);
     if (navigation) {
       // One restart per navigation; the restarted request clears the guard.
       entry.bounced = url;
+      entry.restartedUrls.add(url);
       entry.expectAbort = url;
       return { entry, timezone, url, navigationType: navigation.type, referrer: params.request.headers?.Referer || params.request.headers?.referer || "" };
     }
@@ -346,13 +347,6 @@ function onDebuggerNavigationStarted(source, params) {
   debuggerNavTypes.set(navSignalKey(source.tabId, params.url), { type: params.navigationType, at: Date.now() });
 }
 
-// A restart replaces the navigation with a browser-initiated one. For a
-// navigation started by another site that would change its request: no
-// Sec-Fetch-Site cross-site and SameSite=Strict cookies sent, a CSRF bypass.
-// So restart only navigations that are already browser-initiated (address
-// bar, bookmark, back/forward button: webRequest reports no initiator; a
-// reload keeps the initiator of the entry it reloads) or started by a page of
-// the same origin. Unknown = no restart.
 function takeNavSignals(tabId, url) {
   const key = navSignalKey(tabId, url);
   const signals = { initiator: debuggerNavInitiators.get(key), type: debuggerNavTypes.get(key)?.type || "" };
@@ -361,9 +355,20 @@ function takeNavSignals(tabId, url) {
   return signals;
 }
 
-async function restartableNavigation(tabId, url, signals) {
+// A restart replaces the navigation with a browser-initiated one. For a
+// navigation started by a page that would change its request (no
+// Sec-Fetch-Site cross-site, SameSite=Strict cookies sent): a CSRF bypass.
+// Even a same-origin restart is unsafe, because the restarted request can be
+// redirected cross-site and every later hop then looks browser-initiated. So
+// restart only the first hop of a navigation that is already
+// browser-initiated (address bar, bookmark, back/forward button: webRequest
+// reports no initiator). The restarted request itself, and later reloads of
+// its history entry, report this extension as initiator; they are trusted
+// only for the URL this extension restarted from a browser-initiated
+// navigation (`entry.restartedUrls`), never for a redirect hop.
+async function restartableNavigation(tabId, url, signals, entry, isRedirect) {
   let signal = signals.initiator;
-  if (!signal) {
+  if (!signal && !isRedirect) {
     // The webRequest event normally arrives before the pause; wait briefly.
     const key = navSignalKey(tabId, url);
     const deadline = Date.now() + NAV_SIGNAL_WAIT_MS;
@@ -371,13 +376,10 @@ async function restartableNavigation(tabId, url, signals) {
     signal = debuggerNavInitiators.get(key);
     debuggerNavInitiators.delete(key);
   }
-  let sameOrigin = false;
-  try { sameOrigin = !!signal && signal.initiator === new URL(url).origin; } catch (_) { /* invalid URL */ }
-  // Our own restarts (Page.navigate from this extension) carry the extension
-  // origin; Chrome keeps that initiator for later reloads of the entry.
   const ownOrigin = !!signal && signal.initiator === new URL(chrome.runtime.getURL("")).origin;
-  const restart = !!signal && (signal.initiator === undefined || ownOrigin || sameOrigin);
-  console.debug("[TZ] debugger navigation", JSON.stringify({ tabId, url, initiator: signal ? signal.initiator ?? "browser" : "unknown", type: signals.type, restart }));
+  const browserInitiated = !!signal && (signal.initiator === undefined || (ownOrigin && entry.restartedUrls.has(url)));
+  const restart = browserInitiated && !isRedirect;
+  console.debug("[TZ] debugger navigation", JSON.stringify({ tabId, url, initiator: signal ? signal.initiator ?? "browser" : "unknown", redirect: isRedirect, type: signals.type, restart }));
   return restart ? { type: signals.type } : null;
 }
 

@@ -26,6 +26,7 @@ async function main() {
     if (req.url === '/favicon.ico') { res.writeHead(204); res.end(); return; }
     if (req.url === '/worker.js') { res.setHeader('Content-Type', 'text/javascript'); res.end(fs.readFileSync(path.join(__dirname, 'fixtures/worker.js'))); return; }
     res.setHeader('Content-Type', 'text/html');
+    if (req.url === '/r') { res.writeHead(302, {Location: `http://b.test:${server.address().port}/plain-redirected`}); res.end(); return; }
     if (req.url === '/204') { res.writeHead(204); res.end(); return; }
     if (req.url.startsWith('/plain')) { res.end(`<!doctype html><script>window.early={timezone:${TZ},offset:${JAN}};addEventListener('pageshow',e=>{window.persisted=e.persisted;});</script><title>plain</title><a id="cross" href="http://b.test:${server.address().port}/plain-linked">b</a>`); return; }
     if (req.url === '/frame.html') { res.end(`<!doctype html><script>window.early={timezone:${TZ},offset:${JAN}};</script><title>frame</title>`); return; }
@@ -205,6 +206,24 @@ async function main() {
     check('pageInitiatedCrossSite_notRestarted_reconciled', () => {
       assert.match(linked.decision, /"restart":false/);
       assert.equal(linked.later, 'America/New_York');
+    });
+
+    // Same-origin page navigation to /r that redirects cross-site: neither
+    // hop may be restarted (a restart would launder the redirect into a
+    // browser-initiated request to the other site).
+    const redirTab = await open(`http://a.test:${port}/plain-redir-source`);
+    await cdp.evaluate(redirTab.sessionId, `location.href='/r'`);
+    await until(() => cdp.evaluate(redirTab.sessionId, `location.pathname === '/plain-redirected' && document.readyState === 'complete'`).catch(() => false), 'redirected page');
+    const redirected = {
+      early: await cdp.evaluate(redirTab.sessionId, 'window.early'),
+      later: await until(async () => { const tz = await cdp.evaluate(redirTab.sessionId, TZ); return tz === 'America/New_York' && tz; }, 'reconciled redirect target').catch(() => cdp.evaluate(redirTab.sessionId, TZ)),
+      decisions: swLogs.filter(l => l.includes('debugger navigation') && (l.includes(`/r"`) || l.includes('/plain-redirected')))
+    };
+    results.checks.sameOriginRedirectCrossSite = redirected;
+    check('sameOriginRedirectCrossSite_notRestarted', () => {
+      assert.ok(redirected.decisions.length > 0, 'decision logged');
+      for (const line of redirected.decisions) assert.match(line, /"restart":false/);
+      assert.equal(redirected.later, 'America/New_York');
     });
 
     // Item: a navigation that does not commit (204) must not leave the tab on

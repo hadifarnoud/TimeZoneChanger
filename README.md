@@ -29,7 +29,7 @@ Choose the engine in Options > Engine. Both engines use the same rules
 | | Patch (default) | Debugger |
 |---|---|---|
 | How | Injects `tzcInstallSpoof` into each frame at navigation commit and rewrites `Date`/`Intl` | `chrome.debugger` + CDP `Emulation.setTimezoneOverride`; Chrome's own timezone emulation |
-| Page scripts | Patch can run after early inline scripts | Applied before the first page script for browser-initiated and same-origin navigations (verified); late for navigations started by another site |
+| Page scripts | Patch can run after early inline scripts | Applied before the first page script for browser-initiated navigations (verified); late for navigations started by a page |
 | Workers | Not spoofed | Dedicated workers spoofed (verified) |
 | Iframes | Same-origin and `about:blank` through accessor hooks; cross-origin frames injected separately | All frames; out-of-process frames get their own site's rule |
 | Detectable patching | `Date`/`Intl` functions are replaced | Nothing patched; functions stay `[native code]` |
@@ -52,17 +52,17 @@ Choose the engine in Options > Engine. Both engines use the same rules
   so an override sent while the request is paused arrives after the first
   scripts. The restart happens only when the next document needs a different
   timezone than the tab's current one.
-- **The early-script guarantee covers browser-initiated and same-origin
-  navigations only**: address bar, bookmarks, back/forward button, reloads of
-  such pages, new tabs, and links or scripts on a page of the same origin. A
-  restart turns the navigation into a browser-initiated one (no
+- **The early-script guarantee covers browser-initiated navigations only**:
+  address bar, bookmarks, back/forward button, reloads of such pages and new
+  tabs. A restart turns the navigation into a browser-initiated one (no
   `Sec-Fetch-Site: cross-site`, `SameSite=Strict` cookies sent), which would
-  let another site bypass a CSRF defence. So a navigation started by another
-  site (cross-site link, form, redirect, `window.open`) is never restarted: its
-  override is sent at once and can arrive after the first scripts. The
-  initiator comes from `webRequest.onBeforeRequest` (hence the `webRequest`
-  permission); when it is unknown, the navigation is not restarted. POST
-  navigations are never restarted.
+  let a site bypass another site's CSRF defence, also through a same-origin
+  URL that redirects cross-site. So a navigation started by any page (link,
+  form, script, `window.open`, also same-origin) and every redirect hop is
+  never restarted: its override is sent at once and can arrive after the
+  first scripts. The initiator comes from `webRequest.onBeforeRequest` (hence
+  the `webRequest` permission); when it is unknown, the navigation is not
+  restarted. POST navigations are never restarted.
 - After every top-level commit and failed navigation (download, 204, Stop,
   cancelled `beforeunload`, back/forward cache, prerender activation) the
   extension sets the override again for the current document, so a late or
