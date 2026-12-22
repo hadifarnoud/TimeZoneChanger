@@ -1,12 +1,12 @@
 # TimeZone Changer
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Version](https://img.shields.io/badge/version-2.02-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-3.0-blue.svg)](#)
 [![Browser](https://img.shields.io/badge/Chrome-Extension-green.svg)](#)
 
 `TimeZone Changer` is a Chrome extension (Manifest V3) that aligns browser timezone behavior with your network/IP location, while giving full per-site and per-tab control over spoofing.
 
-## Highlights (v2.02)
+## Highlights (v3.0)
 
 - Automatic timezone detection by IP (`ipwho.is`, `freeipapi.com`)
 - Domain exclusions with wildcard support (`*.domain.com`)
@@ -17,8 +17,43 @@
   - `Auto by IP`
 - Per-tab overrides (session-scoped)
 - Tab-lifetime timezone lock in auto mode (stable behavior while tab is open)
-- Safe patching strategy (Proxy-based where possible)
+- Two engines: JavaScript patching (default) or Chrome's native timezone
+  override through the debugger API (see [Engines](#engines))
 - Popup and Options UI for rule management
+
+## Engines
+
+Choose the engine in Options > Engine. Both engines use the same rules
+(tab override, exclusions, whitelist, site rules, auto lock).
+
+| | Patch (default) | Debugger |
+|---|---|---|
+| How | Injects `tzcInstallSpoof` into each frame at navigation commit and rewrites `Date`/`Intl` | `chrome.debugger` + CDP `Emulation.setTimezoneOverride`; Chrome's own timezone emulation |
+| Page scripts | Patch can run after early inline scripts | Applied before the first page script (verified) |
+| Workers | Not spoofed | Dedicated workers spoofed (verified) |
+| Iframes | Same-origin and `about:blank` through accessor hooks; cross-origin frames injected separately | All frames; out-of-process frames get their own site's rule |
+| Detectable patching | `Date`/`Intl` functions are replaced | Nothing patched; functions stay `[native code]` |
+| Browser UI | None | Chrome shows "TimeZone Changer started debugging this browser" |
+
+**Debugger mode notes**
+
+- Chrome shows the debugging infobar while the extension is attached. Start
+  Chrome with `--silent-debugger-extension-api` to hide it.
+- The `debugger` permission cannot be optional. Chrome shows an extra install
+  warning for it ("Access the page debugger backend").
+- If you click **Cancel** on the infobar, Chrome detaches every tab. The
+  extension does not re-attach a detached tab until it navigates to a different
+  top-level URL, or until you switch the engine. The popup shows this state.
+- Chrome does not allow debugger access to `chrome://`, extension and Chrome
+  Web Store pages. Those pages are skipped.
+- To apply a new timezone before page scripts, the extension aborts the paused
+  top-level request and starts it again (reload, history entry or navigation
+  with the same referrer). Chrome queues renderer commands during a navigation,
+  so an override sent while the request is paused arrives after the first
+  scripts. The restart happens only when the next document needs a different
+  timezone than the tab's current one. POST navigations are not restarted;
+  their override can arrive late.
+- Switching to Patch detaches all tabs.
 
 ## Default Protected Domains
 
@@ -90,7 +125,7 @@ need their own reload. Settings changed in Options also require page reloads.
 
 ## Technical Notes
 
-- The service worker injects `tzcInstallSpoof` (from `spoof.js`) into the page's
+- Patch engine: the service worker injects `tzcInstallSpoof` (from `spoof.js`) into the page's
   MAIN world with `chrome.scripting.executeScript` on `webNavigation.onCommitted`
   (`injectImmediately`), for every frame whose URL is http(s).
 - Rules are resolved per tab and frame hostname by the service worker.
@@ -99,6 +134,12 @@ need their own reload. Settings changed in Options also require page reloads.
 - Same-origin child realms (`about:blank`, `srcdoc`, same-origin frames) are
   patched when the page obtains them through `contentWindow`/`contentDocument`
   or `window.open`.
+- Debugger engine (`debugger-engine.js`): attaches `chrome.debugger` (protocol
+  1.3) to http(s) tabs, enables `Fetch` for `Document` requests and
+  `Target.setAutoAttach` (flatten, wait for debugger) on every tab and iframe
+  session. Out-of-process iframes get the timezone for their own hostname
+  before they run; workers are resumed with the page's timezone. Session maps
+  are rebuilt after a service worker restart.
 - Maintains MV3 compatibility
 
 ## Development and verification
@@ -115,6 +156,7 @@ in separate timezone-configured processes. It does not replace Chrome testing.
 
 ```powershell
 node tests/browser-smoke.cjs
+node tests/browser-smoke-debugger.cjs
 ```
 
 The optional integration probe uses installed Chrome and its DevTools protocol to
@@ -124,24 +166,58 @@ Windows; set `CHROME_PATH` for another installation. It needs a Chrome version s
 `Extensions.loadUnpacked` with `--enable-unsafe-extension-debugging`. Temporary
 profiles are retained under the OS temp directory (`tzc-chrome-*`) for diagnosis.
 
-The probe checks normal/strict-CSP pages, same/cross-origin frames, popup
+`browser-smoke-debugger.cjs` runs the debugger engine against local hosts
+(`*.test` mapped to 127.0.0.1, `--site-per-process`) and writes its result to
+`tests/artifacts/smoke-debugger.json` (gitignored).
+
+The patch probe checks normal/strict-CSP pages, same/cross-origin frames, popup
 validation, site rules and tab disable/fixed/inherit. Chrome may canonicalize
 timezone aliases (for example `Asia/Kathmandu` to `Asia/Katmandu`).
 
 ### Known limitations
 
+**Patch engine**
+
 - Injection happens at navigation commit. The race with early page scripts is
   much smaller than before, but commit-time `executeScript` is not guaranteed to
-  run before inline page scripts.
+  run before inline page scripts. Verified in Chrome 159: a first inline
+  `<script>` saw the real timezone.
 - Workers are still not spoofed. `about:blank` and same-origin iframes are
   patched through accessor hooks (`window.frames[i]` / `window[i]` are not).
   This is not a comprehensive fingerprinting/privacy boundary.
-- Changes to settings require reload; changing an already-confirmed auto lock
-  requires a new tab.
 - Date/Intl patching cannot be indistinguishable from native APIs. Nonstandard
   date-string parsing is engine-specific; standard ISO and common legacy forms,
   local setters and DST transitions have regression coverage, not a guarantee
   of compatibility with every exotic Date use.
+
+**Debugger engine** (verified with `tests/browser-smoke-debugger.cjs`, Chrome 159)
+
+- The timezone override is per renderer process, not per frame. Chrome rejects
+  a second, different override in the same process with
+  `Timezone override is already in effect`; the extension logs it and lets the
+  page load with the override already in effect. Observed:
+  - Same-origin, `about:blank` and other in-process iframes always use the top
+    page's timezone, even when their own host has a different rule.
+  - Cross-site iframes of one site share a process across tabs. With iframes
+    from `c.test` in several tabs, all used the first one's timezone, even in
+    tabs whose tab override asked for another zone.
+  - Two tabs on the same site with different tab overrides got their own
+    timezones (Chrome gave them separate processes). Chrome can put same-site
+    tabs in one process when it reaches its process limit; then the second tab
+    keeps the first tab's timezone.
+- When the extension attaches to a tab that is already navigating (new tab,
+  service worker restart), that first document can load with the real
+  timezone. The extension reloads the tab once if it did not intercept the
+  top-level request.
+- POST navigations and navigations inside out-of-process iframes are not
+  restarted; their new override can arrive after the first scripts.
+- Shared and service workers, the infobar Cancel flow and service worker
+  restarts were not verified end to end.
+
+**Both engines**
+
+- Changes to settings require reload; changing an already-confirmed auto lock
+  requires a new tab.
 
 ## License
 
