@@ -482,6 +482,25 @@ async function reconcileDebuggerTab(tabId, url) {
   await sendTimezone(tabId, "", entry, timezone);
 }
 
+// A new IP timezone reaches pages without a reload where the auto lock allows
+// it (tabs that only had the unlocked system fallback); locked tabs and
+// fixed/disabled rules resolve to the timezone they already have.
+async function onDebuggerRuntimeTimezoneChanged() {
+  await Promise.all([...debuggerTabs.keys()].map(async (tabId) => {
+    let url = "";
+    try { url = (await chrome.tabs.get(tabId)).url || ""; } catch (_) { return; }
+    await reconcileDebuggerTab(tabId, url);
+  }));
+  await Promise.all([...debuggerChildren].filter(([, child]) => child.type === "iframe").map(async ([key, child]) => {
+    const [tabId, sessionId] = [Number(key.slice(0, key.indexOf(":"))), key.slice(key.indexOf(":") + 1)];
+    try {
+      const { targetInfo } = await debuggerSend({ tabId, sessionId }, "Target.getTargetInfo");
+      const timezone = await timezoneForUrl(tabId, targetInfo.url);
+      if (child.timezone !== timezone) await sendTimezone(tabId, sessionId, child, timezone);
+    } catch (_) { /* frame gone */ }
+  }));
+}
+
 async function onDebuggerCommitted(details) {
   if (details.frameId !== 0) return;
   const { tabId, url } = details;

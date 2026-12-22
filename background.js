@@ -190,6 +190,7 @@ async function updateTimezone(force = false) {
 
         if (changed) {
           console.log(`[TZ] Updated timezone: ${stored.timezone || "none"} -> ${parsed.timezone}`);
+          if (stored.timezone !== parsed.timezone) onDebuggerRuntimeTimezoneChanged().catch(reportFailure);
         }
         return true;
       } catch (err) {

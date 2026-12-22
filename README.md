@@ -67,6 +67,9 @@ Choose the engine in Options > Engine. Both engines use the same rules
   cancelled `beforeunload`, back/forward cache, prerender activation) the
   extension sets the override again for the current document, so a late or
   stale override is corrected after the first scripts.
+- When IP detection finds a new timezone, attached tabs that are allowed to
+  change (auto mode without a confirmed lock, see Auto locks) get the new
+  override at once, without a reload. Locked tabs keep their timezone.
 - Switching to Patch detaches all tabs.
 
 ## Default Protected Domains
