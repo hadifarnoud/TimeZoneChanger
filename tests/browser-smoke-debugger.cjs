@@ -294,8 +294,8 @@ async function main() {
     const popup = await open(`chrome-extension://${id}/popup.html`);
     await cdp.send('Target.activateTarget', {targetId: tabA.targetId});
     await cdp.evaluate(popup.sessionId, 'updateUI()');
-    results.checks.popup = await cdp.evaluate(popup.sessionId, '({engine:document.getElementById("current-engine")?.textContent,host:document.getElementById("current-host").textContent,message:document.getElementById("page-message").textContent})');
-    check('popup_engine', () => { assert.match(results.checks.popup.engine, /debugger/i); });
+    results.checks.popup = await cdp.evaluate(popup.sessionId, '({engine:document.getElementById("current-engine")?.textContent,host:document.getElementById("current-host").textContent,message:document.getElementById("page-message").textContent,reenableHidden:document.getElementById("reenable-debugger-btn").hidden})');
+    check('popup_engine', () => { assert.match(results.checks.popup.engine, /debugger/i); assert.equal(results.checks.popup.reenableHidden, true); });
 
     // Switching back to patch detaches every tab.
     await cdp.evaluate(options.sessionId, `chrome.storage.sync.get('settings').then(({settings})=>chrome.storage.sync.set({settings:{...settings,engine:'patch'}}))`);

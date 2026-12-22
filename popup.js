@@ -91,12 +91,14 @@ async function updateUI({ preserveDrafts = false, savedScope = null } = {}) {
   const engineLabels = { patch: "Patch (JavaScript)", debugger: "Debugger (native)" };
   document.getElementById("current-engine").textContent = engineLabels[status.engine] || "Patch (JavaScript)";
   const debuggerMessages = {
-    detached: "Debugger detached (infobar Cancel or another debugger). Navigate this tab to a new page or switch the engine to re-apply.",
+    canceled: "Debugger mode is paused because Cancel was clicked on Chrome's debugging bar. Pages use the real timezone until you re-enable it.",
+    detached: "Debugger detached by another debugger. Navigate this tab to a new page or re-enable debugger mode.",
     "not-attached": "Debugger not attached to this tab yet. Reload the page to apply."
   };
   const pageMessage = !supported ? "Timezone spoofing is not available on this page." : debuggerMessages[status.debuggerStatus] || "";
   document.getElementById("page-message").hidden = !pageMessage;
   document.getElementById("page-message").textContent = pageMessage;
+  document.getElementById("reenable-debugger-btn").hidden = !(status.debuggerStatus === "canceled" || status.debuggerStatus === "detached");
   renderRuleEditor();
   if (status.error) throw new Error(status.error);
 }
@@ -163,6 +165,12 @@ onAction("refresh-btn", async () => {
   const result = await sendMessage({ action: "refresh" });
   if (!result.success) throw new Error("IP lookup failed. Last known data has been kept.");
   await updateUI({ preserveDrafts: true });
+});
+onAction("reenable-debugger-btn", async () => {
+  await sendMessage({ action: "tzc:debugger-reenable" });
+  if (Number.isInteger(currentTabId)) await chrome.tabs.reload(currentTabId);
+  await updateUI({ preserveDrafts: true });
+  document.getElementById("status-message").textContent = "Debugger mode re-enabled. Page reloaded.";
 });
 onAction("open-options-btn", () => chrome.runtime.openOptionsPage());
 

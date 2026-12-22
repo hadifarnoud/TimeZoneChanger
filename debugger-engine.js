@@ -88,10 +88,13 @@ function mutateDebuggerState(change) {
   return write;
 }
 
-// May this tab be attached for a top-level navigation to `url`? A detached
-// tab stays detached until it navigates to a different URL.
+// May this tab be attached for a top-level navigation to `url`? Nothing is
+// attached after a user Cancel until the engine is toggled or re-enabled
+// from the popup. A tab detached for another reason stays detached until it
+// navigates to a different URL.
 async function mayAttachForNavigation(tabId, url) {
-  const { detached } = await getDebuggerState();
+  const { detached, canceled } = await getDebuggerState();
+  if (canceled) return false;
   if (!(tabId in detached)) return true;
   if (detached[tabId] === url) return false;
   await mutateDebuggerState((state) => {
@@ -575,7 +578,9 @@ async function applyEngine(engine) {
 
 async function getDebuggerTabStatus(tabId) {
   if (debuggerTabs.has(tabId)) return "attached";
-  if (tabId in (await getDebuggerState()).detached) return "detached";
+  const state = await getDebuggerState();
+  if (state.canceled) return "canceled";
+  if (tabId in state.detached) return "detached";
   return "not-attached";
 }
 

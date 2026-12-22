@@ -322,13 +322,18 @@ async function handleMessage(msg, sender) {
     });
     return { ok: true };
   }
+  if (msg.action === "tzc:debugger-reenable") {
+    if (!(await isDebuggerEngine())) return { ok: false, error: "engine-not-debugger" };
+    await applyEngine("debugger");
+    return { ok: true };
+  }
   if (msg.action === "tzc:get-tab-status") {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     return getTabStatus(tab);
   }
 }
 
-const MESSAGE_ACTIONS = new Set(["refresh", "tzc:get-settings", "tzc:update-settings", "tzc:add-excluded-site", "tzc:set-site-rule", "tzc:set-tab-rule", "tzc:get-tab-status"]);
+const MESSAGE_ACTIONS = new Set(["refresh", "tzc:get-settings", "tzc:update-settings", "tzc:add-excluded-site", "tzc:set-site-rule", "tzc:set-tab-rule", "tzc:get-tab-status", "tzc:debugger-reenable"]);
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!MESSAGE_ACTIONS.has(msg?.action)) return false;
   handleMessage(msg, sender).then(sendResponse, (error) => {

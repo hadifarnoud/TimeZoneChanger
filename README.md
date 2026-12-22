@@ -41,9 +41,12 @@ Choose the engine in Options > Engine. Both engines use the same rules
   Chrome with `--silent-debugger-extension-api` to hide it.
 - The `debugger` permission cannot be optional. Chrome shows an extra install
   warning for it ("Access the page debugger backend").
-- If you click **Cancel** on the infobar, Chrome detaches every tab. The
-  extension does not re-attach a detached tab until it navigates to a different
-  top-level URL, or until you switch the engine. The popup shows this state.
+- If you click **Cancel** on the infobar, Chrome detaches every tab and
+  debugger mode pauses: the extension attaches to no tab (existing, new or
+  navigating) until you click **Re-enable debugger mode** in the popup or
+  switch the engine. Pages use the real timezone meanwhile. If another
+  debugger detaches one tab, that tab re-attaches when it navigates to a
+  different top-level URL.
 - Chrome does not allow debugger access to `chrome://`, extension and Chrome
   Web Store pages. Those pages are skipped.
 - To apply a new timezone before page scripts, the extension aborts the paused
