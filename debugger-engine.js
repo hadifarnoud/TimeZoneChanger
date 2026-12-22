@@ -24,6 +24,9 @@ const debuggerNavInitiators = new Map();
 const debuggerNavTypes = new Map();
 const NAV_SIGNAL_WAIT_MS = 500;
 const NAV_SIGNAL_TTL_MS = 30000;
+// At most RESTART_LIMIT restarts per tab within RESTART_WINDOW_MS.
+const RESTART_LIMIT = 3;
+const RESTART_WINDOW_MS = 10000;
 // tabId -> counter bumped on every detach, so an attach or rebuild that
 // started before the detach cannot leave an orphan entry.
 const debuggerGenerations = new Map();
@@ -113,11 +116,11 @@ async function setupDebuggerSession(target) {
 
 // Register this extension's session for a tab, unless the tab was detached
 // since `generation` was read. Returns the (possibly existing) entry or null.
-async function adoptDebuggerTab(tabId, targetInfo, generation, lateAttach) {
+async function adoptDebuggerTab(tabId, targetInfo, generation, lateAttach, adopted) {
   const sent = (await getDebuggerState()).sent[sentKey(tabId)];
   if (debuggerTabs.has(tabId)) return debuggerTabs.get(tabId);
   if (debuggerGeneration(tabId) !== generation) return null;
-  const entry = { targetId: targetInfo.targetId, lateAttach, interceptedMain: false, timezone: typeof sent === "string" ? sent : null, bounced: "", expectAbort: "", restartedUrls: new Set() };
+  const entry = { targetId: targetInfo.targetId, lateAttach, interceptedMain: false, timezone: typeof sent === "string" ? sent : null, bounced: "", expectAbort: "", restartedUrls: new Set(), restartTimes: [], adopted };
   debuggerTabs.set(tabId, entry);
   return entry;
 }
@@ -145,7 +148,7 @@ async function attachDebuggerTab(tabId, { lateAttach = false, url = "" } = {}) {
     let entry = null;
     try {
       const { targetInfo } = await debuggerSend(target, "Target.getTargetInfo");
-      entry = await adoptDebuggerTab(tabId, targetInfo, generation, lateAttach);
+      entry = await adoptDebuggerTab(tabId, targetInfo, generation, lateAttach, !fresh);
       if (!entry) {
         if (fresh) await chrome.debugger.detach(target).catch(() => {});
         return false;
@@ -277,6 +280,10 @@ async function onDebuggerRequestPaused(source, params) {
     // page hangs.
     const aborted = !!bounce && await debuggerSend(target, "Fetch.failRequest", { requestId: params.requestId, errorReason: "Aborted" }).then(() => true, () => false);
     if (!aborted) {
+      if (bounce) {
+        bounce.entry.bounced = "";
+        bounce.entry.expectAbort = "";
+      }
       bounce = null;
       await debuggerSend(target, "Fetch.continueRequest", { requestId: params.requestId }).catch(reportFailure);
     }
@@ -311,12 +318,15 @@ async function planRequest(tabId, sessionId, params) {
     if (entry) entry.bounced = "";
     return null;
   }
-  if (!sessionId && entry && params.request?.method === "GET" && entry.bounced !== url) {
+  const now = Date.now();
+  if (entry?.restartTimes) entry.restartTimes = entry.restartTimes.filter((at) => now - at < RESTART_WINDOW_MS);
+  if (!sessionId && entry && params.request?.method === "GET" && entry.bounced !== url && entry.restartTimes.length < RESTART_LIMIT) {
     const navigation = await restartableNavigation(tabId, url, signals, entry, !!params.redirectedRequestId);
     if (navigation) {
       // One restart per navigation; the restarted request clears the guard.
       entry.bounced = url;
       entry.restartedUrls.add(url);
+      entry.restartTimes.push(now);
       entry.expectAbort = url;
       return { entry, timezone, url, navigationType: navigation.type, referrer: params.request.headers?.Referer || params.request.headers?.referer || "" };
     }
@@ -518,7 +528,10 @@ async function onDebuggerCommitted(details) {
     if (!(await mayAttachForNavigation(tabId, url))) return;
     if (!(await attachDebuggerTab(tabId, { url }))) return;
     entry = debuggerTabs.get(tabId);
-    reload = true;
+    // An adopted session (service worker restart) was attached all along;
+    // this document (for example a back/forward cache restore) only needs
+    // the reconcile below.
+    reload = !entry?.adopted;
   } else if (entry.lateAttach) {
     entry.lateAttach = false;
     // Attached after this navigation's request left the browser.

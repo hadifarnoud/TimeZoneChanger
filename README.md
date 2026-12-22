@@ -225,12 +225,18 @@ timezone aliases (for example `Asia/Kathmandu` to `Asia/Katmandu`).
     timezones (Chrome gave them separate processes). Chrome can put same-site
     tabs in one process when it reaches its process limit; then the second tab
     keeps the first tab's timezone.
-- When the extension attaches to a tab that is already navigating (new tab,
-  service worker restart), that first document can load with the real
-  timezone. The extension reloads the tab once if it did not intercept the
-  top-level request.
-- Navigations started by another site, POST navigations and navigations
-  inside out-of-process iframes are not restarted; their new override can
+- The first page of a new tab opened with Ctrl+T (or any tab that starts on
+  a `chrome://` page) loads once with the real timezone: Chrome does not let
+  the extension attach while `chrome://newtab` is shown, so it attaches when
+  the page commits and then reloads it once (verified: the reloaded page sees
+  the spoofed timezone in its first script). Form submissions are not
+  reloaded. The same applies when attaching loses the race with a
+  navigation; a service-worker restart does not reload.
+- At most 3 navigation restarts per tab in 10 seconds; beyond that the
+  override is sent without a restart and can be late.
+- Navigations started by a page (also same-origin), redirect hops, POST
+  navigations and navigations inside out-of-process iframes are not
+  restarted; their new override can
   arrive after the first scripts (verified: a link from a.test to b.test ran
   its first script with a.test's timezone, then b.test's after commit).
 - A page restored from the back/forward cache keeps the timezone it had until
