@@ -26,6 +26,8 @@ async function main() {
     if (req.url === '/favicon.ico') { res.writeHead(204); res.end(); return; }
     if (req.url === '/worker.js') { res.setHeader('Content-Type', 'text/javascript'); res.end(fs.readFileSync(path.join(__dirname, 'fixtures/worker.js'))); return; }
     res.setHeader('Content-Type', 'text/html');
+    if (req.url === '/204') { res.writeHead(204); res.end(); return; }
+    if (req.url.startsWith('/plain')) { res.end(`<!doctype html><script>window.early={timezone:${TZ},offset:${JAN}};addEventListener('pageshow',e=>{window.persisted=e.persisted;});</script><title>plain</title><a id="cross" href="http://b.test:${server.address().port}/plain-linked">b</a>`); return; }
     if (req.url === '/frame.html') { res.end(`<!doctype html><script>window.early={timezone:${TZ},offset:${JAN}};</script><title>frame</title>`); return; }
     res.end(fs.readFileSync(path.join(__dirname, 'fixtures/debugger.html'), 'utf8').replaceAll('PORT', server.address().port));
   });
@@ -60,7 +62,12 @@ async function main() {
       const {sessionId} = await cdp.send('Target.attachToTarget', {targetId, flatten: true});
       await cdp.send('Runtime.enable', {}, sessionId);
       await cdp.send('Page.enable', {}, sessionId);
-      if (url) await navigate({sessionId}, url);
+      if (url) {
+        await navigate({sessionId}, url);
+        // The extension may reload a first page it attached to too late.
+        await pause(400);
+        await until(() => cdp.evaluate(sessionId, 'document.readyState === "complete"').catch(() => false), 'settled ' + url);
+      }
       return {targetId, sessionId};
     }
     async function navigate(tab, url) {
@@ -156,7 +163,9 @@ async function main() {
     const hops = [await navEarly()];
     await navigate(nav, `http://b.test:${port}/nav2`); hops.push(await navEarly());
     await navigate(nav, `http://a.test:${port}/nav3`); hops.push(await navEarly());
-    await cdp.evaluate(nav.sessionId, 'history.back()');
+    // Back button: browser-initiated history navigation.
+    const history = await cdp.send('Page.getNavigationHistory', {}, nav.sessionId);
+    await cdp.send('Page.navigateToHistoryEntry', {entryId: history.entries[history.currentIndex - 1].id}, nav.sessionId);
     await until(() => cdp.evaluate(nav.sessionId, 'location.pathname === "/nav2" && document.readyState === "complete"').catch(() => false), 'history back');
     hops.push(await navEarly());
     await cdp.evaluate(nav.sessionId, `location.href='http://b.test:${port}/nav4'`);
@@ -182,6 +191,56 @@ async function main() {
       assert.equal(soloAfter.early.timezone, 'America/Sao_Paulo');
       assert.equal(soloAfter.historyLength, soloBefore.historyLength);
     });
+
+    // Page-initiated cross-site navigation (link on a.test to b.test): not
+    // restarted (CSRF safety), so the override can be late; the reconcile on
+    // commit must still leave the page on the right timezone.
+    const linkTab = await open(`http://a.test:${port}/plain-link-source`);
+    await cdp.evaluate(linkTab.sessionId, 'document.getElementById("cross").click()');
+    await until(() => cdp.evaluate(linkTab.sessionId, `location.pathname === '/plain-linked' && document.readyState === 'complete'`).catch(() => false), 'cross-site link');
+    const linked = {early: await cdp.evaluate(linkTab.sessionId, 'window.early')};
+    linked.later = await until(async () => { const tz = await cdp.evaluate(linkTab.sessionId, TZ); return tz === 'America/New_York' && tz; }, 'reconciled link target').catch(() => cdp.evaluate(linkTab.sessionId, TZ));
+    linked.decision = swLogs.filter(l => l.includes('debugger navigation') && l.includes('/plain-linked')).at(-1);
+    results.checks.pageInitiatedCrossSite = linked;
+    check('pageInitiatedCrossSite_notRestarted_reconciled', () => {
+      assert.match(linked.decision, /"restart":false/);
+      assert.equal(linked.later, 'America/New_York');
+    });
+
+    // Item: a navigation that does not commit (204) must not leave the tab on
+    // the other host's override.
+    const noCommit = await open(`http://a.test:${port}/plain-204-source`);
+    await cdp.send('Page.navigate', {url: `http://off.test:${port}/204`}, noCommit.sessionId);
+    await pause(1000);
+    const after204 = await cdp.evaluate(noCommit.sessionId, `({url:location.href,timezone:${TZ}})`);
+    results.checks.noCommit204 = after204;
+    check('noCommit204_reconciled', () => { assert.match(after204.url, /plain-204-source/); assert.equal(after204.timezone, tokyo); });
+
+    // bfcache: spoofed a.test -> excluded off.test -> Back.
+    const bf = await open(`http://a.test:${port}/plain-bfcache`);
+    await navigate(bf, `http://off.test:${port}/plain-off`);
+    const offTz = await cdp.evaluate(bf.sessionId, TZ);
+    const bfHistory = await cdp.send('Page.getNavigationHistory', {}, bf.sessionId);
+    await cdp.send('Page.navigateToHistoryEntry', {entryId: bfHistory.entries[bfHistory.currentIndex - 1].id}, bf.sessionId);
+    await until(() => cdp.evaluate(bf.sessionId, `location.pathname === '/plain-bfcache' && document.readyState === 'complete'`).catch(() => false), 'bfcache back');
+    await pause(300);
+    const bfBack = await cdp.evaluate(bf.sessionId, `({persisted:window.persisted===true,early:window.early,timezone:${TZ}})`);
+    results.checks.bfcacheBack = {offTimezone: offTz, back: bfBack};
+    check('bfcacheBack_reconciled', () => { assert.equal(offTz, systemTimezone); assert.equal(bfBack.timezone, tokyo); });
+
+    // Ctrl+T: a real new tab page, then the user types an address.
+    const ntp = await cdp.send('Target.createTarget', {url: 'chrome://newtab/'});
+    const ntpSession = (await cdp.send('Target.attachToTarget', {targetId: ntp.targetId, flatten: true})).sessionId;
+    await cdp.send('Runtime.enable', {}, ntpSession);
+    await pause(300);
+    const ntpUrl = (await cdp.send('Target.getTargetInfo', {targetId: ntp.targetId})).targetInfo.url;
+    await cdp.send('Page.navigate', {url: `http://a.test:${port}/plain-newtab`}, ntpSession);
+    const ntpResult = await until(async () => {
+      const value = await cdp.evaluate(ntpSession, `document.readyState === 'complete' && location.pathname === '/plain-newtab' && window.early ? {early:window.early,navigationType:performance.getEntriesByType('navigation')[0].type} : false`).catch(() => false);
+      return value && value.early.timezone === tokyo && value;
+    }, 'new tab first page spoofed').catch(() => cdp.evaluate(ntpSession, `({early:window.early,navigationType:performance.getEntriesByType('navigation')[0]?.type})`).catch(error => ({error: error.message})));
+    results.checks.newTabPage = {startUrl: ntpUrl, ...ntpResult};
+    check('newTabFirstPage', () => { assert.equal(ntpResult.early.timezone, tokyo); });
 
     // f (observation): same site, two tabs, different per-tab overrides.
     const s1 = await open(`http://a.test:${port}/same1`);
