@@ -88,8 +88,15 @@ async function updateUI({ preserveDrafts = false, savedScope = null } = {}) {
   document.getElementById("current-mode").textContent = supported ? modeLabels[status.mode] || status.mode : "Not available";
   document.getElementById("effective-timezone").textContent = supported ? status.timezone || "Unknown" : "Not available";
   document.getElementById("rule-source").textContent = supported ? sourceLabels[status.source] || status.source : "Not applicable";
-  document.getElementById("page-message").hidden = supported;
-  document.getElementById("page-message").textContent = supported ? "" : "Timezone spoofing is not available on this page.";
+  const engineLabels = { patch: "Patch (JavaScript)", debugger: "Debugger (native)" };
+  document.getElementById("current-engine").textContent = engineLabels[status.engine] || "Patch (JavaScript)";
+  const debuggerMessages = {
+    detached: "Debugger detached (infobar Cancel or another debugger). Navigate this tab to a new page or switch the engine to re-apply.",
+    "not-attached": "Debugger not attached to this tab yet. Reload the page to apply."
+  };
+  const pageMessage = !supported ? "Timezone spoofing is not available on this page." : debuggerMessages[status.debuggerStatus] || "";
+  document.getElementById("page-message").hidden = !pageMessage;
+  document.getElementById("page-message").textContent = pageMessage;
   renderRuleEditor();
   if (status.error) throw new Error(status.error);
 }

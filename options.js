@@ -59,6 +59,7 @@ async function render() {
   const settings = await loadSettings();
   if (!settings) return;
 
+  document.getElementById("engine-select").value = settings.engine === "debugger" ? "debugger" : "patch";
   const excludeList = document.getElementById("exclude-list");
   const whitelistList = document.getElementById("whitelist-list");
   const rulesList = document.getElementById("rules-list");
@@ -97,6 +98,13 @@ async function render() {
     );
   });
 }
+
+onAction("save-engine-btn", async () => {
+  const settings = await loadSettings();
+  settings.engine = document.getElementById("engine-select").value === "debugger" ? "debugger" : "patch";
+  await saveSettings(settings);
+  await render();
+});
 
 onAction("add-exclude-btn", async () => {
   const input = document.getElementById("exclude-input");

@@ -11,6 +11,18 @@
     <p id="status-message" role="status" aria-live="polite"></p>
 
     <section class="card">
+      <h2>Engine</h2>
+      <p class="hint">Patch mode rewrites Date and Intl in each page with JavaScript. Debugger mode uses Chrome's own timezone override: no JS patching, applies before page scripts, covers workers and iframes. Chrome shows a "started debugging this browser" bar (hide with launch flag --silent-debugger-extension-api).</p>
+      <div class="row">
+        <select id="engine-select" aria-label="Engine">
+          <option value="patch">Patch (JavaScript)</option>
+          <option value="debugger">Debugger (Chrome native override)</option>
+        </select>
+        <button id="save-engine-btn">Save</button>
+      </div>
+    </section>
+
+    <section class="card">
       <h2>Excluded Sites</h2>
       <p class="hint">On excluded domains spoofing is fully disabled and system timezone is used.</p>
       <div class="row">
