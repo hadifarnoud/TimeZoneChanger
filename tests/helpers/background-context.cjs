@@ -38,7 +38,7 @@ function backgroundContext(options = {}) {
     },
     runtime:{onInstalled:event('installed'),onStartup:event('startup'),onMessage:event('message')},
     alarms:{onAlarm:event('alarm'),create(){}},
-    webNavigation:{onBeforeNavigate:event('navigate'),onCommitted:event('committed')},
+    webNavigation:{onBeforeNavigate:event('navigate'),onCommitted:event('committed'),onErrorOccurred:event('navigationError')},
     scripting:{async executeScript(injection){(options.injections||[]).push(injection);}},
     tabs:{
       onRemoved:event('removed'),onCreated:event('created'),

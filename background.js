@@ -244,6 +244,9 @@ chrome.webNavigation.onCommitted.addListener((details) => {
   injectSpoof(details).catch(reportFailure);
   onDebuggerCommitted(details).catch(reportFailure);
 });
+chrome.webNavigation.onErrorOccurred.addListener((details) => {
+  onDebuggerNavigationError(details).catch(reportFailure);
+});
 chrome.tabs.onRemoved.addListener((tabId) => {
   clearTabState(tabId).catch(reportFailure);
   onDebuggerTabRemoved(tabId).catch(reportFailure);

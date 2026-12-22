@@ -229,6 +229,7 @@ async function planRequest(tabId, sessionId, params) {
   if (!sessionId && entry && params.request?.method === "GET" && entry.bounced !== url) {
     // One restart per navigation; the restarted request clears the guard.
     entry.bounced = url;
+    entry.expectAbort = url;
     return { entry, timezone, url, referrer: params.request.headers?.Referer || params.request.headers?.referer || "" };
   }
   // POST, child frame or repeated bounce: best effort, may apply late.
@@ -302,14 +303,47 @@ async function onDebuggerBeforeNavigate(details) {
   await attachDebuggerTab(details.tabId, { lateAttach: true, url: details.url });
 }
 
+// The override is chosen before a navigation commits. When it does not commit
+// (download, 204, Stop, cancelled beforeunload) or a document arrives with no
+// request (back/forward cache, prerender activation), the tab can be left
+// with another document's timezone. Set it again for the current document.
+async function reconcileDebuggerTab(tabId, url) {
+  const entry = debuggerTabs.get(tabId);
+  if (!entry) return;
+  const timezone = await timezoneForUrl(tabId, url);
+  if (debuggerTabs.get(tabId) !== entry || entry.timezone === timezone) return;
+  entry.timezone = timezone;
+  await setSessionTimezone({ tabId }, timezone);
+}
+
 async function onDebuggerCommitted(details) {
   if (details.frameId !== 0) return;
   const entry = debuggerTabs.get(details.tabId);
-  if (!entry?.lateAttach) return;
-  entry.lateAttach = false;
-  // Attached after this navigation's request left the browser: the document
-  // was not intercepted, so its timezone may be wrong. Reload once.
-  if (!entry.interceptedMain && getHostname(details.url)) await chrome.tabs.reload(details.tabId);
+  if (!entry) return;
+  if (entry.lateAttach) {
+    entry.lateAttach = false;
+    // Attached after this navigation's request left the browser: the document
+    // was not intercepted, so its timezone may be wrong. Reload once.
+    if (!entry.interceptedMain && getHostname(details.url)) {
+      await chrome.tabs.reload(details.tabId);
+      return;
+    }
+  }
+  await reconcileDebuggerTab(details.tabId, details.url);
+}
+
+async function onDebuggerNavigationError(details) {
+  if (details.frameId !== 0) return;
+  const entry = debuggerTabs.get(details.tabId);
+  if (!entry) return;
+  // Our own abort before a restart: the restart sets the override.
+  if (entry.expectAbort && entry.expectAbort === details.url) {
+    entry.expectAbort = "";
+    return;
+  }
+  let url = "";
+  try { url = (await chrome.tabs.get(details.tabId)).url || ""; } catch (_) { return; }
+  await reconcileDebuggerTab(details.tabId, url);
 }
 
 async function onDebuggerTabCreated(tab) {
