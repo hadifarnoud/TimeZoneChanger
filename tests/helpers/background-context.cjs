@@ -28,14 +28,20 @@ function backgroundContext(options = {}) {
       Object.assign(data[area], snapshot);
     }
   }]));
+  storage.onChanged = event('storageChanged');
   const chrome = {
     storage,
+    debugger:{
+      onEvent:event('debuggerEvent'),onDetach:event('debuggerDetach'),
+      async attach(){},async detach(){},async getTargets(){return [];},
+      async sendCommand(_target,method){return method==='Target.getTargetInfo'?{targetInfo:{targetId:'T',type:'page'}}:{};}
+    },
     runtime:{onInstalled:event('installed'),onStartup:event('startup'),onMessage:event('message')},
     alarms:{onAlarm:event('alarm'),create(){}},
     webNavigation:{onBeforeNavigate:event('navigate'),onCommitted:event('committed')},
     scripting:{async executeScript(injection){(options.injections||[]).push(injection);}},
     tabs:{
-      onRemoved:event('removed'),
+      onRemoved:event('removed'),onCreated:event('created'),
       async query(){return options.activeTab === null ? [] : [options.activeTab || {id:1,url:'https://example.com/'}];},
       async get(id){return options.activeTab?.id === id ? options.activeTab : {id,url:'https://example.com/'};}
     }
@@ -45,7 +51,7 @@ function backgroundContext(options = {}) {
     console:{log(){},warn(){}},
     setTimeout: options.setTimeout || setTimeout, clearTimeout,
     fetch: options.fetch || (async()=>{throw new Error('offline');}),
-    importScripts(file) { vm.runInContext(fs.readFileSync(path.join(__dirname,'../..',file),'utf8'),context); }
+    importScripts(...files) { for(const file of files) vm.runInContext(fs.readFileSync(path.join(__dirname,'../..',file),'utf8'),context); }
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname,'../../background.js'),'utf8'),context);
   return {

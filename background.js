@@ -1,4 +1,4 @@
-importScripts("shared.js", "spoof.js");
+importScripts("shared.js", "spoof.js", "debugger-engine.js");
 
 const APIS = [
   {
@@ -152,10 +152,12 @@ async function getPageConfig(tabId, hostname) {
 async function getTabStatus(tab) {
   const hostname = getHostname(tab?.url || "");
   if (!hostname) {
-    return { tabId: tab?.id ?? null, supported: false, hostname: "", mode: "disable", timezone: "", shouldSpoof: false, source: "unsupported", siteRule: null, tabOverride: null };
+    const { engine } = await getSettings();
+    return { tabId: tab?.id ?? null, supported: false, hostname: "", mode: "disable", timezone: "", shouldSpoof: false, source: "unsupported", engine, debuggerStatus: "", siteRule: null, tabOverride: null };
   }
   const [config, settings, state] = await Promise.all([getPageConfig(tab.id, hostname), getSettings(), getTabState()]);
-  return { tabId: tab.id, supported: true, hostname, ...config, siteRule: settings.siteRules[hostname] || null, tabOverride: state[tab.id]?.tabOverride || null };
+  const debuggerStatus = settings.engine === "debugger" ? await getDebuggerTabStatus(tab.id) : "";
+  return { tabId: tab.id, supported: true, hostname, ...config, engine: settings.engine, debuggerStatus, siteRule: settings.siteRules[hostname] || null, tabOverride: state[tab.id]?.tabOverride || null };
 }
 
 async function updateTimezone(force = false) {
@@ -214,6 +216,7 @@ async function initialize() {
 async function injectSpoof(details) {
   const hostname = getHostname(details.url || "");
   if (!hostname || !Number.isInteger(details.tabId) || details.tabId < 0) return;
+  if (await isDebuggerEngine()) return;
   const config = await getPageConfig(details.tabId, hostname);
   if (!config.shouldSpoof || !config.timezone) return;
   const target = details.documentId ? { tabId: details.tabId, documentIds: [details.documentId] } : { tabId: details.tabId, frameIds: [details.frameId] };
@@ -235,11 +238,19 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 chrome.webNavigation.onBeforeNavigate.addListener((details) => {
   if (details.frameId === 0) updateTimezone().catch(reportFailure);
+  onDebuggerBeforeNavigate(details).catch(reportFailure);
 });
 chrome.webNavigation.onCommitted.addListener((details) => {
   injectSpoof(details).catch(reportFailure);
+  onDebuggerCommitted(details).catch(reportFailure);
 });
-chrome.tabs.onRemoved.addListener((tabId) => { clearTabState(tabId).catch(reportFailure); });
+chrome.tabs.onRemoved.addListener((tabId) => {
+  clearTabState(tabId).catch(reportFailure);
+  onDebuggerTabRemoved(tabId).catch(reportFailure);
+});
+// Service worker (re)start in debugger mode: sessions can outlive the worker,
+// so re-enumerate tabs and rebuild the in-memory session maps.
+isDebuggerEngine().then((on) => on && attachAllDebuggerTabs()).catch(reportFailure);
 
 function invalidFixedRule(rule) {
   return rule?.mode === "fixed" && !TZC_SHARED.isValidTimezone(String(rule.timezone || "").trim());
