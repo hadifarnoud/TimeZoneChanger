@@ -15,7 +15,8 @@ const RULES = {
   'b.test': {mode: 'fixed', timezone: 'America/New_York'},
   'c.test': {mode: 'fixed', timezone: 'Asia/Kolkata'},
   'off.test': {mode: 'disable', timezone: ''},
-  'solo.test': {mode: 'fixed', timezone: 'Australia/Sydney'}
+  'solo.test': {mode: 'fixed', timezone: 'Australia/Sydney'},
+  'pre.a.test': {mode: 'fixed', timezone: 'Europe/Paris'}
 };
 
 async function main() {
@@ -26,6 +27,17 @@ async function main() {
     if (req.url === '/favicon.ico') { res.writeHead(204); res.end(); return; }
     if (req.url === '/worker.js') { res.setHeader('Content-Type', 'text/javascript'); res.end(fs.readFileSync(path.join(__dirname, 'fixtures/worker.js'))); return; }
     res.setHeader('Content-Type', 'text/html');
+    if (req.url === '/plain-pre-source') {
+      prerenderRequests.length = 0;
+      res.end(`<!doctype html><script>window.early={timezone:${TZ},offset:${JAN}};</script><script type="speculationrules">{"prerender":[{"source":"list","urls":["http://pre.a.test:${server.address().port}/plain-prerendered"]}]}</script><a id="go" href="http://pre.a.test:${server.address().port}/plain-prerendered">go</a>`);
+      return;
+    }
+    if (req.url === '/plain-prerendered') {
+      prerenderRequests.push(req.headers['sec-purpose'] || '');
+      res.setHeader('Supports-Loading-Mode', 'credentialed-prerender');
+      res.end(`<!doctype html><script>window.early={timezone:${TZ},offset:${JAN},prerendering:document.prerendering===true};</script><title>prerendered</title>`);
+      return;
+    }
     if (req.url === '/r') { res.writeHead(302, {Location: `http://b.test:${server.address().port}/plain-redirected`}); res.end(); return; }
     if (req.url === '/204') { res.writeHead(204); res.end(); return; }
     if (req.url.startsWith('/plain')) { res.end(`<!doctype html><script>window.early={timezone:${TZ},offset:${JAN}};addEventListener('pageshow',e=>{window.persisted=e.persisted;});</script><title>plain</title><a id="cross" href="http://b.test:${server.address().port}/plain-linked">b</a>`); return; }
@@ -39,6 +51,7 @@ async function main() {
   let cdp;
   const results = {engine: 'debugger', checks: {}, observations: {}};
   const swLogs = [];
+  const prerenderRequests = [];
   try {
     const endpointFile = path.join(profile, 'DevToolsActivePort');
     const endpoint = await until(() => fs.existsSync(endpointFile) && fs.readFileSync(endpointFile, 'utf8'), 'Chrome DevTools endpoint');
@@ -260,6 +273,21 @@ async function main() {
     }, 'new tab first page spoofed').catch(() => cdp.evaluate(ntpSession, `({early:window.early,navigationType:performance.getEntriesByType('navigation')[0]?.type})`).catch(error => ({error: error.message})));
     results.checks.newTabPage = {startUrl: ntpUrl, ...ntpResult};
     check('newTabFirstPage', () => { assert.equal(ntpResult.early.timezone, tokyo); });
+
+    // Prerender: Chrome refuses speculation-rules prerendering while a
+    // debugger is attached to the page (PrerenderingDisabledByDevTools). Open
+    // the source page WITHOUT the test's own CDP session, so only the
+    // extension is attached, and see whether the server ever gets a
+    // prerender request (Sec-Purpose: prefetch;prerender).
+    const preTarget = await cdp.send('Target.createTarget', {url: `http://a.test:${port}/plain-pre-source`});
+    await pause(3000);
+    const preAttached = await cdp.evaluate(options.sessionId, `chrome.debugger.getTargets().then(t=>t.filter(x=>x.url.includes('plain-pre-source')).map(x=>x.attached))`);
+    results.checks.prerender = {extensionAttached: preAttached, prerenderRequests: [...prerenderRequests]};
+    check('prerenderDisabledWhileAttached', () => {
+      assert.deepEqual(preAttached, [true]);
+      assert.equal(prerenderRequests.filter(p => p.includes('prerender')).length, 0);
+    });
+    await cdp.send('Target.closeTarget', {targetId: preTarget.targetId});
 
     // f (observation): same site, two tabs, different per-tab overrides.
     const s1 = await open(`http://a.test:${port}/same1`);

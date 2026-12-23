@@ -67,9 +67,14 @@ Choose the engine in Options > Engine. Both engines use the same rules
   the `webRequest` permission); when it is unknown, the navigation is not
   restarted. POST navigations are never restarted.
 - After every top-level commit and failed navigation (download, 204, Stop,
-  cancelled `beforeunload`, back/forward cache, prerender activation) the
+  cancelled `beforeunload`, back/forward cache) the
   extension sets the override again for the current document, so a late or
   stale override is corrected after the first scripts.
+- Chrome does not prerender (speculation rules) pages while a debugger is
+  attached (`PrerenderingDisabledByDevTools`), so in debugger mode pages are
+  not prerendered and no prerendered document can keep a wrong timezone
+  (verified: the same page is prerendered without a debugger and not with
+  the extension attached).
 - When IP detection finds a new timezone, attached tabs that are allowed to
   change (auto mode without a confirmed lock, see Auto locks) get the new
   override at once, without a reload. Locked tabs keep their timezone.
