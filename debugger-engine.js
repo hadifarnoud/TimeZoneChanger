@@ -535,7 +535,7 @@ async function onDebuggerCommitted(details) {
   } else if (entry.lateAttach) {
     entry.lateAttach = false;
     // Attached after this navigation's request left the browser.
-    reload = !entry.interceptedMain && !!getHostname(url);
+    reload = !entry.adopted && !entry.interceptedMain && !!getHostname(url);
   }
   // Never reload a form submission: it could silently re-send a POST. Its
   // override is applied late by the reconcile below.

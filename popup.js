@@ -167,7 +167,8 @@ onAction("refresh-btn", async () => {
   await updateUI({ preserveDrafts: true });
 });
 onAction("reenable-debugger-btn", async () => {
-  await sendMessage({ action: "tzc:debugger-reenable" });
+  const result = await sendMessage({ action: "tzc:debugger-reenable" });
+  if (!result?.ok) throw new Error("Could not re-enable debugger mode. Check the engine in Options.");
   if (Number.isInteger(currentTabId)) await chrome.tabs.reload(currentTabId);
   await updateUI({ preserveDrafts: true });
   document.getElementById("status-message").textContent = "Debugger mode re-enabled. Page reloaded.";
